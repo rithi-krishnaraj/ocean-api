@@ -1,8 +1,9 @@
-DEV = docker compose --compatibility -f docker-compose.yml -f docker-compose-dev.yml
-PROD = docker compose --compatibility -f docker-compose.yml -f docker-compose-production.yml
+# HOST_UID/HOST_GID: the container runs as you, so files it writes in data/ stay yours
+DEV = HOST_UID=$$(id -u) HOST_GID=$$(id -g) docker compose --compatibility -f docker-compose.yml -f docker-compose-dev.yml
+PROD = HOST_UID=$$(id -u) HOST_GID=$$(id -g) docker compose --compatibility -f docker-compose.yml -f docker-compose-production.yml
 
 server-compose-build-nocache:
-	docker compose --compatibility build --no-cache
+	$(DEV) build --no-cache
 
 # Local: http://localhost:8001 (foreground / background)
 server-compose-interactive:
@@ -16,15 +17,24 @@ server-compose-production:
 	$(PROD) up --build -d
 
 server-compose-down:
-	docker compose down
+	$(DEV) down
 
-# Import new or changed datasets from datasets.yaml into the running container.
-#   make import                     everything new or changed
-#   make import ARGS="go_dom_eb"    one dataset
-#   make import ARGS="--force"      re-import everything
-#   make import ARGS="--list"       show what is imported
-import:
-	docker exec ocean-portal python import_datasets.py $(ARGS)
+# Import a GNPS2 task (FBMN or EB) as a dataset in data/; the running server sees it at once.
+# Same as POST /api/datasets. Runs in the API's image (no Python packages needed here).
+#   make download                                  the Ocean FBMN dataset
+#   make download ARGS="<task_id> <dataset_name>"  any FBMN or EB task (replaces that dataset if it exists)
+download:
+	$(DEV) build
+	docker run --rm --user $$(id -u):$$(id -g) -v "$(CURDIR)/data:/app/data" ocean-portal \
+		python importer.py $(or $(ARGS),454547be77d94ae1ad00d798046ee7a0 ocean_fbmn)
+
+# Rewrite datasets imported before chunked import in row groups (see convert.py);
+# safe while the server runs.
+#   make convert                       every dataset
+#   make convert ARGS="<name> ..."     just these
+convert:
+	$(DEV) build
+	docker run --rm --user $$(id -u):$$(id -g) -v "$(CURDIR)/data:/app/data" ocean-portal python convert.py $(ARGS)
 
 attach:
 	docker exec -i -t ocean-portal /bin/bash
@@ -32,4 +42,4 @@ attach:
 logs:
 	docker logs -f ocean-portal
 
-.PHONY: server-compose-build-nocache server-compose-interactive server-compose server-compose-production server-compose-down import attach logs
+.PHONY: server-compose-build-nocache server-compose-interactive server-compose server-compose-production server-compose-down download convert attach logs

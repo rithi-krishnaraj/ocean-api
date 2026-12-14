@@ -1,107 +1,79 @@
 """
-Sign-in with GNPS2 accounts, and who may change data.
+Sign-in with GNPS2 accounts, for adding, editing and deleting datasets, and the owners
+and admins who may do so (admins.py).
 
-- POST /auth/login takes a GNPS2 username and password and checks them with GNPS2's own
-  sign-in (ai.gnps2.org /login, then /me). The password is passed through once and never
-  stored or logged. On success the API issues its own bearer token:
-  `Authorization: Bearer <token>` on later requests.
-- Being a GNPS2 user is not enough: the account must also be on this API's user list.
-  Roles:
-    admin     upload/replace/delete any dataset, and add, change or remove users
-    uploader  upload datasets, and replace/delete the ones they uploaded
-- Owners are admins named in the server config (OCEAN_ADMINS, comma-separated GNPS2
-  usernames). They can't be removed through the API, so nobody can lock them out.
+    POST   /api/auth/login        {"username", "password"}: checked with GNPS2's own sign-in
+                                  (ai.gnps2.org /login, then /me). The password is passed through
+                                  once and never stored or logged. Returns this API's own token.
+    GET    /api/auth/me           who the token belongs to
+    POST   /api/auth/logout       signs out (the token stops working)
 
-Reading data needs no sign-in.
+    GET    /api/admins            every admin (owners included), and the owners  (admins)
+    POST   /api/admins            {"username"}: make a GNPS2 user an admin (owners only)
+    DELETE /api/admins/{username} remove an admin                        (owners only)
+
+Later requests send `Authorization: Bearer <token>`. Being a GNPS2 user is not enough: the
+account must be an owner (OCEAN_OWNERS) or an admin. Owners add and remove admins; owners
+and admins add, edit and delete datasets. An admin who is removed can't use their token
+any more. Reading data needs no sign-in.
+
+Tokens are signed (HMAC) with AUTH_SECRET, or a random secret kept in data/.auth-secret,
+so they survive restarts and `--reload`. They last TOKEN_DAYS days (default 7).
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import http.cookiejar
 import json
 import os
 import re
 import secrets
-import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
-from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from importer import DATA_DIR
+import admins
+from tables import DATA_DIR
 
-DB_PATH = DATA_DIR / "ocean.db"
 GNPS2_AUTH_URL = os.environ.get("GNPS2_AUTH_URL", "https://ai.gnps2.org").rstrip("/")
-OWNERS = {u.strip().lower() for u in os.environ.get("OCEAN_ADMINS", "").split(",") if u.strip()}
 TOKEN_DAYS = float(os.environ.get("TOKEN_DAYS", "7"))
 USERNAME_RE = re.compile(r"[A-Za-z0-9_.@+-]{1,128}")
-Role = Literal["admin", "uploader"]
-
-# ---------------------------------------------------------------------------
-# Storage (SQLite in the data volume, so it survives rebuilds)
-# ---------------------------------------------------------------------------
-
-_init_lock = threading.Lock()
-_initialized = False
 
 
-def db() -> sqlite3.Connection:
-    global _initialized
-    con = sqlite3.connect(DB_PATH, timeout=10)
-    con.row_factory = sqlite3.Row
-    if not _initialized:
-        with _init_lock:
-            con.executescript("""
-                CREATE TABLE IF NOT EXISTS users (
-                    username   TEXT PRIMARY KEY,
-                    role       TEXT NOT NULL CHECK (role IN ('admin', 'uploader')),
-                    added_by   TEXT,
-                    added_at   TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS tokens (
-                    token_hash TEXT PRIMARY KEY,
-                    username   TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
-                );
-            """)
-            _initialized = True
-    return con
+def _load_secret() -> bytes:
+    if os.environ.get("AUTH_SECRET"):
+        return os.environ["AUTH_SECRET"].encode()
+    path = DATA_DIR / ".auth-secret"
+    DATA_DIR.mkdir(exist_ok=True)
+    try:
+        return path.read_bytes().strip()
+    except FileNotFoundError:
+        secret = secrets.token_urlsafe(32).encode()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(secret)
+        return secret
 
 
-def _now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+SECRET = _load_secret()
+_revoked: dict[str, float] = {}  # token id -> expiry; signed-out tokens (forgotten on restart)
+_revoked_lock = threading.Lock()
 
 
-def _hash(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def role_of(username: str) -> Optional[str]:
-    username = username.lower()
-    if username in OWNERS:
-        return "admin"
-    with db() as con:
-        row = con.execute("SELECT role FROM users WHERE username = ?", (username,)).fetchone()
-    return row["role"] if row else None
-
-
-# ---------------------------------------------------------------------------
-# GNPS2 password check
-# ---------------------------------------------------------------------------
+# ---- GNPS2 password check ----------------------------------------------------------
 
 class BadCredentials(Exception):
     pass
 
 
-def _find_username(obj) -> Optional[str]:
+def _find_username(obj) -> str | None:
     """The account name in GNPS2's /me reply (tolerates a nested {"user": {...}})."""
     if isinstance(obj, dict):
         for key in ("username", "user_name", "login", "user"):
@@ -116,13 +88,13 @@ def _find_username(obj) -> Optional[str]:
 
 
 def gnps2_check_password(username: str, password: str) -> str:
-    """Return the GNPS2 username if the password is right; raise BadCredentials if not,
-    or HTTPException(502) if GNPS2 can't be reached."""
+    """The GNPS2 username if the password is right; BadCredentials if not;
+    HTTPException(502) if GNPS2 can't be reached."""
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    headers = {"content-type": "application/json", "User-Agent": "ocean-metabolome-api/0.3"}
+    headers = {"content-type": "application/json", "User-Agent": "ocean-portal-api"}
 
-    def call(method: str, path: str, body: Optional[dict] = None):
+    def call(method: str, path: str, body: dict | None = None):
         req = urllib.request.Request(f"{GNPS2_AUTH_URL}{path}", method=method, headers=headers,
                                      data=json.dumps(body).encode() if body is not None else None)
         with opener.open(req, timeout=20) as resp:
@@ -139,61 +111,86 @@ def gnps2_check_password(username: str, password: str) -> str:
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise HTTPException(502, f"Could not reach GNPS2 to check the password: {exc}") from None
     finally:
-        try:  # end the GNPS2 session we just opened; we only needed it to check the password
-            if jar:
+        if len(jar):  # end the GNPS2 session we opened; it was only needed to check the password
+            try:
                 call("POST", "/logout", {})
-        except Exception:
-            pass
+            except Exception:
+                pass
     return (_find_username(me) or username).strip()
 
 
-# ---------------------------------------------------------------------------
-# Tokens and the current user
-# ---------------------------------------------------------------------------
+# ---- Tokens ------------------------------------------------------------------------
 
-@dataclass
-class User:
-    username: str
-    role: str
-
-    @property
-    def is_admin(self) -> bool:
-        return self.role == "admin"
+def _b64(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
-_bearer = HTTPBearer(auto_error=False, description="Token from POST /auth/login")
+def _unb64(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
-def current_user(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> User:
+def make_token(username: str) -> tuple[str, float]:
+    expires = time.time() + TOKEN_DAYS * 86400
+    body = _b64(json.dumps({"u": username, "exp": int(expires), "id": secrets.token_urlsafe(9)}).encode())
+    sig = _b64(hmac.new(SECRET, body.encode(), hashlib.sha256).digest())
+    return f"{body}.{sig}", expires
+
+
+def read_token(token: str) -> dict | None:
+    try:
+        body, sig = token.split(".")
+        good = _b64(hmac.new(SECRET, body.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, good):
+            return None
+        claims = json.loads(_unb64(body))
+    except (ValueError, TypeError):
+        return None
+    if claims.get("exp", 0) < time.time() or claims.get("id") in _revoked:
+        return None
+    return claims
+
+
+_bearer = HTTPBearer(auto_error=False, description="Token from POST /api/auth/login")
+
+
+def signed_in_admin(creds: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> str | None:
+    """The signed-in admin's GNPS2 username; None if no token was sent."""
     if creds is None:
-        raise HTTPException(401, "Sign in first: POST /auth/login, then send 'Authorization: Bearer <token>'.",
+        return None
+    claims = read_token(creds.credentials)
+    if claims is None:
+        raise HTTPException(401, "Your sign-in has expired; sign in with GNPS2 again.",
                             headers={"WWW-Authenticate": "Bearer"})
-    with db() as con:
-        row = con.execute("SELECT username, expires_at FROM tokens WHERE token_hash = ?",
-                          (_hash(creds.credentials),)).fetchone()
-    if row is None or row["expires_at"] < time.time():
-        raise HTTPException(401, "Token is invalid or expired; sign in again.", headers={"WWW-Authenticate": "Bearer"})
-    role = role_of(row["username"])
-    if role is None:
-        raise HTTPException(403, f"{row['username']} no longer has access to this API.")
-    return User(row["username"], role)
+    if not admins.is_admin(claims["u"]):
+        raise HTTPException(403, f"{claims['u']} isn't an admin of this portal.")
+    return claims["u"]
 
 
-def require_uploader(user: User = Depends(current_user)) -> User:
-    return user  # every listed user can upload
+def viewer_is_admin(creds: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> bool:
+    """For public routes that show admins a little more (hidden datasets): True for a
+    signed-in admin. Never refuses: a missing, expired or unknown token just means the public."""
+    claims = read_token(creds.credentials) if creds else None
+    return claims is not None and admins.is_admin(claims["u"])
 
 
-def require_admin(user: User = Depends(current_user)) -> User:
-    if not user.is_admin:
-        raise HTTPException(403, "Only admins can do this.")
-    return user
+def require_signed_in_admin(username: str | None = Depends(signed_in_admin)) -> str:
+    """A signed-in admin; 401 if no token was sent."""
+    if username is None:
+        raise HTTPException(401, "This needs an admin's GNPS2 sign-in (POST /api/auth/login).",
+                            headers={"WWW-Authenticate": "Bearer"})
+    return username
 
 
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
+def require_owner(username: str = Depends(require_signed_in_admin)) -> str:
+    """A signed-in owner; 403 for an admin who isn't one."""
+    if not admins.is_owner(username):
+        raise HTTPException(403, "Only an owner can add or remove admins.")
+    return username
 
-router = APIRouter()
+
+# ---- Endpoints ---------------------------------------------------------------------
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 class LoginBody(BaseModel):
@@ -201,98 +198,87 @@ class LoginBody(BaseModel):
     password: str = Field(..., description="GNPS2 password (checked by GNPS2, never stored)")
 
 
-@router.post("/auth/login", tags=["auth"])
+@router.post("/login")
 def login(body: LoginBody):
-    """Sign in with a GNPS2 account. Returns a bearer token for the upload and admin
-    endpoints. The account must be on this API's user list (see GET /users)."""
-    if not USERNAME_RE.fullmatch(body.username.strip()) or not body.password:
+    """Sign in with a GNPS2 account. Returns a bearer token for adding, editing and deleting
+    datasets. The account must be one of the portal's admins (GET /api/admins)."""
+    name = body.username.strip()
+    if not USERNAME_RE.fullmatch(name) or not body.password:
         raise HTTPException(422, "Give a GNPS2 username and password.")
     try:
-        username = gnps2_check_password(body.username.strip(), body.password).lower()
+        username = gnps2_check_password(name, body.password).lower()
     except BadCredentials:
         time.sleep(1)  # slow down password guessing
         raise HTTPException(401, "GNPS2 username or password is incorrect.") from None
-    role = role_of(username)
-    if role is None:
-        raise HTTPException(403, f"Signed in to GNPS2 as {username}, but {username} isn't allowed to "
-                                 "upload to this API. Ask an admin to add you.")
-    token = secrets.token_urlsafe(32)
-    expires = time.time() + TOKEN_DAYS * 86400
-    with db() as con:
-        con.execute("DELETE FROM tokens WHERE expires_at < ?", (time.time(),))
-        con.execute("INSERT INTO tokens VALUES (?, ?, ?, ?)", (_hash(token), username, time.time(), expires))
-    return {"token": token, "token_type": "bearer", "username": username, "role": role,
+    if not admins.is_admin(username):
+        raise HTTPException(403, f"Signed in to GNPS2 as {username}, but {username} isn't an admin of "
+                                 "this portal; an admin can add them.")
+    token, expires = make_token(username)
+    return {"token": token, "token_type": "bearer", "username": username, "owner": admins.is_owner(username),
             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires))}
 
 
-@router.post("/auth/logout", tags=["auth"])
-def logout(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer), user: User = Depends(current_user)):
-    """Revoke this token."""
-    with db() as con:
-        con.execute("DELETE FROM tokens WHERE token_hash = ?", (_hash(creds.credentials),))
-    return {"signed_out": user.username}
+@router.get("/me")
+def me(username: str | None = Depends(signed_in_admin)):
+    """Who the token belongs to (`username` is null when no token is sent)."""
+    return {"username": username, "admin": username is not None,
+            "owner": username is not None and admins.is_owner(username)}
 
 
-@router.get("/auth/me", tags=["auth"])
-def me(user: User = Depends(current_user)):
-    """Who this token belongs to, and their role."""
-    return {"username": user.username, "role": user.role, "owner": user.username in OWNERS}
+@router.post("/logout")
+def logout(creds: HTTPAuthorizationCredentials | None = Depends(_bearer)):
+    """Sign out: this token stops working."""
+    claims = read_token(creds.credentials) if creds else None
+    if claims:
+        with _revoked_lock:
+            now = time.time()
+            for k in [k for k, exp in _revoked.items() if exp < now]:
+                del _revoked[k]
+            _revoked[claims["id"]] = claims["exp"]
+    return {"signed_out": claims["u"] if claims else None}
 
 
-@router.get("/users", tags=["users"])
-def list_users(_: User = Depends(require_admin)):
-    """Everyone who may upload, with their role. Owners come from the server config."""
-    with db() as con:
-        rows = [dict(r) for r in con.execute("SELECT * FROM users ORDER BY role, username")]
-    owners = [{"username": u, "role": "admin", "owner": True, "added_by": "server config"}
-              for u in sorted(OWNERS)]
-    return owners + [{**r, "owner": False} for r in rows if r["username"] not in OWNERS]
+# ---- Admins ------------------------------------------------------------------------
+
+admins_router = APIRouter(prefix="/api/admins", tags=["auth"])
 
 
-class UserBody(BaseModel):
-    role: Role = Field(..., description="admin: manage users and all datasets; uploader: upload datasets")
+class NewAdmin(BaseModel):
+    username: str = Field(..., description="GNPS2 username")
 
 
-def _check_username(username: str) -> str:
-    username = username.strip().lower()
-    if not USERNAME_RE.fullmatch(username):
-        raise HTTPException(422, "Not a valid GNPS2 username.")
-    if username in OWNERS:
-        raise HTTPException(409, f"{username} is an owner (set in the server config) and can't be changed here.")
-    return username
+@admins_router.get("")
+def list_admins(_: str = Depends(require_signed_in_admin)):
+    """Every admin by GNPS2 username, owners included (owners are admins), and which of
+    them are owners (set in OCEAN_OWNERS; only they can add and remove admins)."""
+    return {"admins": admins.list_admins(), "owners": admins.OWNERS}
 
 
-def _admins_left(con: sqlite3.Connection, without: str) -> int:
-    n = con.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND username != ?", (without,)).fetchone()[0]
-    return n + len(OWNERS)
+@admins_router.post("", status_code=201)
+def add_admin(body: NewAdmin, by: str = Depends(require_owner)):
+    """Make a GNPS2 user an admin: they can then sign in and add, edit and delete datasets.
+    The name isn't checked with GNPS2, so spell it as they sign in."""
+    name = body.username.strip()
+    if not USERNAME_RE.fullmatch(name):
+        raise HTTPException(422, "Give a GNPS2 username (letters, digits and _ . @ + -).")
+    try:
+        added = admins.add_admin(name)
+    except admins.IsOwner:
+        raise HTTPException(409, f"{name.lower()} is an owner, which includes being an admin.") from None
+    if not added:
+        raise HTTPException(409, f"{name.lower()} is already an admin.")
+    return {"username": name.lower(), "added_by": by, "admins": admins.list_admins(), "owners": admins.OWNERS}
 
 
-@router.put("/users/{username}", tags=["users"])
-def put_user(username: str, body: UserBody, admin: User = Depends(require_admin)):
-    """Add a GNPS2 user, or change their role. Takes effect immediately, including for
-    tokens they already hold."""
-    username = _check_username(username)
-    with db() as con:
-        old = con.execute("SELECT role FROM users WHERE username = ?", (username,)).fetchone()
-        if old and old["role"] == "admin" and body.role != "admin" and _admins_left(con, username) == 0:
-            raise HTTPException(409, "That would leave no admins.")
-        if old:
-            con.execute("UPDATE users SET role = ?, updated_at = ? WHERE username = ?", (body.role, _now(), username))
-        else:
-            con.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?)", (username, body.role, admin.username, _now(), _now()))
-    return {"username": username, "role": body.role, "created": old is None}
-
-
-@router.delete("/users/{username}", tags=["users"])
-def delete_user(username: str, _: User = Depends(require_admin)):
-    """Remove a user. Their tokens stop working; datasets they uploaded stay."""
-    username = _check_username(username)
-    with db() as con:
-        old = con.execute("SELECT role FROM users WHERE username = ?", (username,)).fetchone()
-        if not old:
-            raise HTTPException(404, f"{username} is not on the user list.")
-        if old["role"] == "admin" and _admins_left(con, username) == 0:
-            raise HTTPException(409, "That would leave no admins.")
-        con.execute("DELETE FROM users WHERE username = ?", (username,))
-        con.execute("DELETE FROM tokens WHERE username = ?", (username,))
-    return {"removed": username}
+@admins_router.delete("/{username}", status_code=204)
+def remove_admin(username: str, _: str = Depends(require_owner)):
+    """Remove an admin. Their sign-in stops working at once. Owners can't be removed here;
+    they are set in OCEAN_OWNERS."""
+    try:
+        removed = admins.remove_admin(username)
+    except admins.IsOwner:
+        raise HTTPException(409, f"{username.lower()} is an owner; owners are set in the server's settings "
+                                 "(OCEAN_OWNERS).") from None
+    if not removed:
+        raise HTTPException(404, f"{username.lower()} isn't an admin.")
+    return Response(status_code=204)

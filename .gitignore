@@ -8,3 +8,6 @@ __pycache__/
 
 # Local secrets, if any are ever added
 .env
+
+# The datasets from before the move to Parquet (kept in case they are needed)
+old-data/

@@ -2,17 +2,24 @@
 # docker-compose-production.yml (ocean-metabolome-portal.gnps2.org); see the Makefile.
 services:
   ocean-portal:
+    image: ocean-portal
     build:
       context: .
       dockerfile: Dockerfile
     container_name: ocean-portal
+    # run as the host user (set by the Makefile) so the datasets it imports stay theirs
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     volumes:
-      - ./data:/app/data:rw
-      # mounted, so adding a dataset needs no rebuild: edit it, then `make import`
-      - ./datasets.yaml:/app/datasets.yaml:ro
+      # the datasets; the API imports, renames and deletes them here
+      - ./data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
-      # GNPS2 usernames of the owners (admins that can't be removed through the API),
-      # comma-separated. Override in a .env file next to this one: OCEAN_ADMINS=a,b
-      - OCEAN_ADMINS=${OCEAN_ADMINS:-rithi1203}
+      # owners (comma-separated GNPS2 usernames): they add and remove admins.
+      # Owners and admins may add/edit/delete datasets; reading stays open.
+      # Override in a .env file: OCEAN_OWNERS=a,b
+      - OCEAN_OWNERS=${OCEAN_OWNERS:-rithi1203,daniel}
+      # optional first admins, used only while data/.admins.json doesn't exist yet
+      - OCEAN_ADMINS=${OCEAN_ADMINS:-}
+      # optional: scripts may send this as X-Admin-Token instead of signing in
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
     restart: unless-stopped

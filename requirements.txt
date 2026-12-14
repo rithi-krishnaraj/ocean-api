@@ -1,9 +1,9 @@
 fastapi
 uvicorn[standard]
 pandas
+pyarrow
 pyyaml
-numpy
 scipy
 numba
-rdkit
 python-multipart
+openpyxl

@@ -6,3 +6,5 @@ data
 Makefile
 docker-compose*.yml
 README.md
+old-data
+STATS.md

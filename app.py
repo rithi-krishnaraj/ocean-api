@@ -1,748 +1,1345 @@
 """
-Ocean Metabolome API: marine metabolomics data from GNPS2, as an API with no web page.
+Ocean Metabolome API: the portal's datasets, filtering and statistics, as an API with no
+web page. The React portal (ocean-metabolome-portal/frontend) and any other client call it.
 
-- Reading is public: datasets, samples, features, and the data behind each plot (map,
-  metabolite box plot, Van Krevelen, carbon oxidation state, PCoA), filtered by sample
-  metadata and by metabolite. Clients (scripts, notebooks, AI agents, any front end)
-  draw their own plots.
-- Changing data needs a GNPS2 account on this API's user list (see auth.py): uploaders
-  add datasets from a GNPS2 task ID or from uploaded files; admins also manage users.
+Each dataset is a GNPS task (FBMN or Everything Bagel) imported into data/<name>/ by
+importer.py, which fetches it as ocean-metabolome-portal/backend/gnps_client.py does:
+info.json (name, workflow, task ID, source GNPS2/GNPS1) plus its feature, metadata and
+annotation tables as Parquet (see tables.py).
+
+    GET    /api/datasets                          every dataset: name, workflow, task ID, tables, import status
+    GET    /api/datasets/{name}                   one dataset, with each table's size
+    GET    /api/datasets/{name}/tables/{table}    a page of a table (features, metadata, annotations)
+    POST   /api/datasets                          add a dataset: {"task_id", "dataset_name"}; imports in the background
+                                                  (its metadata must have latitude and longitude columns)
+    POST   /api/datasets/upload                   add a dataset from uploaded files (multipart: dataset_name,
+                                                  features, metadata, optional annotations; csv, tsv,
+                                                  txt, xlsx or parquet); converts in the background
+    PATCH  /api/datasets/{name}                   rename it, re-import it from another task ID, hide it
+                                                  (`hidden`) and/or hide metadata columns (`hidden_columns`)
+    DELETE /api/datasets/{name}                   delete it
+    DELETE /api/imports/failed                    clear every failed import's message
+    GET    /api/samples                           every sample (metadata row) of the saved datasets
+    POST   /api/samples/search                    samples of chosen datasets, filtered by the metadata
+                                                  categories they share (optionally with one feature's
+                                                  intensities)
+    GET    /api/metabolites                       every feature (metabolite) of the saved datasets
+    POST   /api/metabolites/search                features detected in the samples a sample search keeps,
+                                                  by row ID / m/z / RT / annotation
+    GET    /api/samples/metabolites?dataset=&sample=   the features detected in one sample, most intense first
+    GET    /api/samples/metadata?dataset=&sample=      one sample's metadata row
+
+Statistics dashboard (stats.py; the old portal's four analyses):
+    GET    /api/stats/options?dataset=            what the forms offer: samples, metadata columns, classes
+    POST   /api/stats/{boxplot,pcoa,vankrevelen,nosc}      run one; the full result (no sign-in).
+                                                  ?with_report=true adds the dashboard's figures,
+                                                  tables, summary and caveats (report.py)
+    POST   /api/stats/{test}/jobs                 the same, as a job (for the dashboard's progress bar)
+    GET    /api/stats/jobs/{job}                  a job's step, share done, seconds left; when done, its result
+    DELETE /api/stats/jobs/{job}                  stop a job
+
+Adding, editing and deleting datasets needs a GNPS2 sign-in (auth.py): POST /api/auth/login
+with the GNPS2 username and password of an admin, then send `Authorization: Bearer <token>`.
+Scripts may instead send X-Admin-Token if ADMIN_TOKEN is set. Reading is always open.
+
+Admins can hide a dataset, or some of its metadata columns, from the public (visibility.py,
+kept in its info.json). New datasets are shown with every column. Hidden datasets and
+columns are left out of every public route; signed-in admins still see hidden datasets in
+GET /api/datasets[/{name}], with their settings.
+
+Owners and admins (admins.py). Owners are set in OCEAN_OWNERS (default rithi1203,daniel);
+admins are kept in data/.admins.json. Owners and admins add, edit and delete datasets.
+    GET    /api/admins                            every admin (owners included) and the owners
+    POST   /api/admins                            add an admin: {"username"} (owners only)
+    DELETE /api/admins/{username}                 remove an admin (owners only)
+These need a GNPS2 sign-in (not X-Admin-Token).
 
 Run:   uvicorn app:app --reload --port 8001
-Docs:  http://localhost:8001/docs   (interactive)
-Spec:  http://localhost:8001/openapi.json   (what an AI agent reads to learn the API)
+Docs:  http://localhost:8001/docs
 """
-from __future__ import annotations
-
 import json
 import os
 import re
+import secrets
 import shutil
+import subprocess
+import sys
+import threading
 import time
-from typing import Literal, Optional
+import traceback
+from bisect import bisect_right
+from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
-import yaml
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+import pyarrow.parquet as pq
+from scipy import sparse
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-import analysis
 import auth
-import jobs
-import store
-from auth import User, require_uploader
-from importer import DATA_DIR, WORKFLOW_FILES
-from query import (CHEMISTRY_FILTER_COLUMNS, FeatureFilter, SampleFilter, _key, chem_rows, feature_mask,
-                   feature_stats, require_samples, sample_mask)
+import progress
+import report
+import stats
+import visibility
+from importer import (ImportFailed, check_file_type, check_name, check_task_id, delete_dataset,
+                      remove_leftovers, rename_dataset, upload_folder)
+from tables import DATA_DIR, TABLES, compound_names, parquet_path
 
-DATASETS_YAML = DATA_DIR.parent / "datasets.yaml"
-MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "2048"))
-DATASET_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+APP_DIR = Path(__file__).parent
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN") or None
+Table = Literal["features", "metadata", "annotations"]
 
-app = FastAPI(
-    title="Ocean Metabolome API",
-    version="0.3.0",
-    description=(
-        "Marine metabolomics data from GNPS2 (FBMN / Everything Bagel). Each dataset has features "
-        "(m/z, RT, annotation name), samples (metadata incl. latitude/longitude) and an abundance "
-        "matrix (feature x sample peak areas).\n\n"
-        "**Reading** is public. `GET /datasets/{id}/columns` lists the metadata columns and their values; "
-        "use them in the `samples` filter of the `POST .../query` and `POST .../plots/...` endpoints, "
-        "which return the data behind a map, box plot, Van Krevelen diagram, carbon oxidation plot or PCoA "
-        "for exactly the samples and metabolites asked for. Clients draw their own plots.\n\n"
-        "**Uploading** needs a GNPS2 account on this API's user list: `POST /auth/login` with the GNPS2 "
-        "username and password, then send `Authorization: Bearer <token>`. Imports run in the background; "
-        "poll `GET /jobs/{job_id}`."
-    ),
-)
+DATA_DIR.mkdir(exist_ok=True)
+remove_leftovers()
+
+app = FastAPI(title="Ocean Metabolome API")
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(auth.router)
+app.include_router(auth.admins_router)
 
 
-# ---------------------------------------------------------------------------
-# Datasets
-# ---------------------------------------------------------------------------
-
-@app.get("/", tags=["info"])
-def hello():
-    """What this API is, where its docs are, and which datasets are loaded."""
-    return {"message": "Ocean Metabolome API: marine metabolomics data from GNPS2.",
-            "docs": "/docs", "openapi": "/openapi.json",
-            "datasets": [d["dataset_id"] for d in store.all_infos()]}
+def dataset_dir(name: str) -> Path:
+    folder = DATA_DIR / name
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or not (folder / "info.json").exists():
+        raise HTTPException(404, f"Dataset '{name}' not found.")
+    return folder
 
 
-@app.get("/datasets", tags=["datasets"])
-def list_datasets():
-    """All imported datasets, with feature/sample counts."""
-    return store.all_infos()
+def public_dataset_dir(name: str) -> Path:
+    """A dataset the public may see: 404 for one an admin has hidden."""
+    folder = dataset_dir(name)
+    if visibility.is_hidden(name):
+        raise HTTPException(404, f"Dataset '{name}' not found.")
+    return folder
 
 
-@app.get("/datasets/{dataset_id}", tags=["datasets"])
-def get_dataset(dataset_id: str):
-    """Summary of one dataset."""
-    return store.info(dataset_id)
+def require_admin(user: str | None = Depends(auth.signed_in_admin),
+                  x_admin_token: str | None = Header(None)) -> str:
+    """A GNPS2-signed-in admin (Authorization: Bearer), or a script with ADMIN_TOKEN."""
+    if user:
+        return user
+    if ADMIN_TOKEN and x_admin_token and secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
+        return "admin-token"
+    raise HTTPException(401, "Adding, editing and deleting datasets needs a GNPS2 sign-in "
+                             "(POST /api/auth/login).", headers={"WWW-Authenticate": "Bearer"})
 
 
-@app.get("/datasets/{dataset_id}/columns", tags=["datasets"])
-def get_columns(dataset_id: str, max_values: int = Query(500, ge=1, le=10000)):
-    """What you can filter on. `samples`: each metadata column, numeric (min/max, use a
-    `{min, max}` range) or categorical (values with sample counts, use a list).
-    `features`: values of the chemistry columns usable in a FeatureFilter's `chemistry`."""
-    cols = []
-    for c in store.metadata_columns(dataset_id):
-        vals = pd.Series(store.column_text(dataset_id, c))
-        present = vals.dropna()
-        entry = {"column": c, "n_missing": int(vals.isna().sum())}
-        if store.is_numeric(present):
-            nums = pd.to_numeric(present, errors="coerce").dropna()
-            entry.update(type="numeric", min=float(nums.min()), max=float(nums.max()), n_distinct=int(nums.nunique()))
+# ---- Reading tables ------------------------------------------------------------
+
+@lru_cache(maxsize=64)
+def _parquet_info(path: str, mtime: float) -> tuple[int, list[str], tuple[int, ...]]:
+    """A Parquet file's row count, column names and the first row of each row group,
+    from its header alone."""
+    f = pq.ParquetFile(path)
+    starts, row = [], 0
+    for i in range(f.num_row_groups):
+        starts.append(row)
+        row += f.metadata.row_group(i).num_rows
+    return f.metadata.num_rows, f.schema_arrow.names, tuple(starts)
+
+
+@lru_cache(maxsize=32)
+def _read_chunk(path: str, mtime: float, columns: tuple[str, ...], groups: tuple[int, ...]) -> pd.DataFrame:
+    """Just these columns of these row groups (kept, so paging within them is instant).
+    Tables are saved in row groups of tables.ROW_GROUP_ROWS rows, so a page of a large
+    table reads a small part of the file."""
+    return pq.ParquetFile(path).read_row_groups(list(groups), columns=list(columns)).to_pandas()
+
+
+def clear_caches():
+    _parquet_info.cache_clear()
+    _read_chunk.cache_clear()
+    _metadata_frame.cache_clear()
+    _feature_index.cache_clear()
+    _coordinates.cache_clear()
+    _dataset_view.cache_clear()
+    _formula_base.cache_clear()
+    with _stats_lock:
+        _distance_cache.clear()
+        _result_cache.clear()
+
+
+def table_file(name: str, table: str) -> Path:
+    path = parquet_path(dataset_dir(name), table)
+    if not path.exists():
+        raise HTTPException(404, f"Dataset '{name}' has no {table} table.")
+    return path
+
+
+def table_shape(name: str, table: str) -> tuple[int, int]:
+    path = table_file(name, table)
+    rows, columns, _ = _parquet_info(str(path), path.stat().st_mtime)
+    return rows, len(columns)
+
+
+# ---- Imports (run importer.py in a separate process) --------------------------
+
+# dataset name -> {"task_id", "status": "importing" | "failed", "step" | "error"};
+# an import that succeeds is removed (the dataset is then just there)
+jobs: dict[str, dict] = {}
+jobs_lock = threading.Lock()
+
+
+def start_import(name: str, task_id: str | None) -> None:
+    """Import a GNPS task, or with no task ID the files uploaded for this dataset, in the
+    background; caller holds jobs_lock."""
+    jobs[name] = {"task_id": task_id, "status": "importing", "step": "Starting"}
+    threading.Thread(target=_run_import, args=(name, task_id), daemon=True).start()
+
+
+def _run_import(name: str, task_id: str | None) -> None:
+    args = [task_id, name] if task_id else ["--upload", name]
+    proc = subprocess.Popen([sys.executable, "-u", str(APP_DIR / "importer.py"), *args],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=APP_DIR)
+    last = ""
+    for line in proc.stdout:
+        if line.strip():
+            last = line.strip()
+            with jobs_lock:
+                jobs[name]["step"] = last
+    code = proc.wait()
+    with jobs_lock:
+        if code == 0:
+            jobs.pop(name, None)
         else:
-            counts = present.value_counts()
-            entry.update(type="categorical", n_distinct=len(counts),
-                         values=[{"value": k, "n_samples": int(v)} for k, v in counts.head(max_values).items()])
-        cols.append(entry)
-    chem = store.load(dataset_id, "chemistry")
-    feature_values = {c: [{"value": k, "n_features": int(v)} for k, v in chem[c].value_counts().head(max_values).items()]
-                      for c in CHEMISTRY_FILTER_COLUMNS if c in chem.columns}
-    feats = store.load(dataset_id, "features")
-    return {"dataset_id": dataset_id, "n_samples": len(store.abundance(dataset_id).samples), "samples": cols,
-            "features": {"mz": {"min": float(feats["mz"].min()), "max": float(feats["mz"].max())},
-                         "rt": {"min": float(feats["rt"].min()), "max": float(feats["rt"].max())},
-                         "chemistry": feature_values}}
+            jobs[name] = {"task_id": task_id, "status": "failed",
+                          "error": last or f"The import stopped (exit code {code})."}
+    clear_caches()
+    warm_feature_indexes()
 
 
-@app.get("/datasets/{dataset_id}/samples", tags=["samples"])
-def get_samples(dataset_id: str):
-    """Sample metadata (one row per sample), including latitude/longitude when present."""
-    return store.records(store.load(dataset_id, "metadata"))
+def _status(job: dict | None) -> dict:
+    if job is None:
+        return {"status": "ready"}
+    return {"status": job["status"], "step": job.get("step"), "error": job.get("error")}
+
+
+# ---- Routes --------------------------------------------------------------------
+
+@app.get("/", include_in_schema=False)
+def hello():
+    """What this API is and where its docs are."""
+    return {"message": "Ocean Metabolome API: marine metabolomics data from GNPS2.",
+            "docs": "/docs", "openapi": "/openapi.json"}
+
+
+@app.get("/api/datasets")
+def list_datasets(admin: bool = Depends(auth.viewer_is_admin)):
+    """Each dataset's name, workflow (FBMN or EB), GNPS task ID and `source` (GNPS2, or
+    GNPS1 for an older FBMN task), the tables it has, and its
+    import status: `ready`, `importing` (with the current `step`) or `failed` (with the
+    `error`). `available` is false for a dataset still being imported for the first time,
+    or whose first import failed. `hidden` datasets are listed only for a signed-in admin."""
+    with jobs_lock:
+        pending = {name: dict(job) for name, job in jobs.items()}
+    datasets = []
+    for info in DATA_DIR.glob("*/info.json"):
+        folder = info.parent
+        if folder.name.startswith("."):
+            continue
+        try:
+            d = json.loads(info.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue  # being replaced right now
+        hidden = bool(d.get("hidden", False))
+        job = pending.pop(folder.name, None)
+        if hidden and not admin:
+            continue
+        datasets.append({"dataset_name": folder.name, "workflow": d.get("workflow"),
+                         "task_id": d.get("task_id"), "source": d.get("source", "GNPS2"),
+                         "tables": [t for t in TABLES if parquet_path(folder, t).exists()],
+                         "available": True, "hidden": hidden, **_status(job)})
+    for name, job in pending.items():
+        datasets.append({"dataset_name": name, "workflow": None, "task_id": job["task_id"], "source": None,
+                         "tables": [], "available": False, "hidden": False, **_status(job)})
+    datasets.sort(key=lambda d: d["dataset_name"].lower())
+    return {"datasets": datasets}
+
+
+@app.get("/api/datasets/{name}")
+def get_dataset(name: str, admin: bool = Depends(auth.viewer_is_admin)):
+    """One dataset: name, workflow, task ID, its metadata's latitude and longitude
+    columns (`lat_col`, `lon_col`), and the size of each of its tables. For a signed-in
+    admin also what is hidden (`hidden`, `hidden_columns`) and every metadata column
+    (`metadata_columns`); for the public, a hidden dataset is not found."""
+    folder = dataset_dir(name) if admin else public_dataset_dir(name)
+    info = json.loads((folder / "info.json").read_text())
+    tables = {}
+    for table in TABLES:
+        try:
+            rows, columns = table_shape(name, table)
+            tables[table] = {"rows": rows, "columns": columns}
+        except HTTPException:
+            tables[table] = None
+    out = {"dataset_name": name, "workflow": info.get("workflow"), "task_id": info.get("task_id"),
+           "source": info.get("source", "GNPS2"),
+           "lat_col": info.get("lat_col"), "lon_col": info.get("lon_col"), "tables": tables}
+    if admin:
+        metadata = parquet_path(folder, "metadata")
+        out["hidden"] = bool(info.get("hidden", False))
+        out["hidden_columns"] = visibility.hidden_columns(name)
+        out["metadata_columns"] = (_parquet_info(str(metadata), metadata.stat().st_mtime)[1]
+                                   if metadata.exists() else [])
+    return out
+
+
+@app.get("/api/datasets/{name}/tables/{table}")
+def get_table(
+    name: str,
+    table: Table,
+    offset: int = Query(0, ge=0, description="First row"),
+    limit: int = Query(50, ge=1, le=1000, description="Number of rows"),
+    col_offset: int = Query(0, ge=0, description="First column (the feature table has one column per sample)"),
+    col_limit: int = Query(50, ge=1, le=5000, description="Number of columns"),
+    admin: bool = Depends(auth.viewer_is_admin),
+):
+    """A page of one table: features (feature quantification), metadata or annotations.
+    `rows` are lists in `columns` order; missing values are null. The public doesn't see
+    hidden datasets or hidden metadata columns."""
+    if not admin:
+        public_dataset_dir(name)
+    path = table_file(name, table)
+    mtime = path.stat().st_mtime
+    total_rows, columns, starts = _parquet_info(str(path), mtime)
+    if table == "metadata" and not admin:
+        hidden = set(visibility.hidden_columns(name))
+        columns = [c for c in columns if c not in hidden]
+    wanted = tuple(columns[col_offset: col_offset + col_limit])
+    end = min(offset + limit, total_rows)
+    if wanted and offset < end:
+        # the row groups holding rows offset .. end-1
+        first, last = bisect_right(starts, offset) - 1, bisect_right(starts, end - 1) - 1
+        chunk = _read_chunk(str(path), mtime, wanted, tuple(range(first, last + 1)))
+        page = chunk.iloc[offset - starts[first]: end - starts[first]]
+    else:
+        page = pd.DataFrame(index=range(max(end - offset, 0)), columns=list(wanted))
+    return {
+        "dataset_name": name, "table": table,
+        "total_rows": total_rows, "total_columns": len(columns),
+        "offset": offset, "col_offset": col_offset,
+        "columns": [str(c) for c in page.columns],
+        "rows": json.loads(page.to_json(orient="values")),  # NaN -> null
+    }
+
+
+# ---- Samples: every dataset's metadata rows, filtered --------------------------
+
+VALUE_LIST_MAX = 100  # a category with at most this many distinct values is filtered by picking values
+DATASET_COL = "\0dataset"
+
+
+def _text(v) -> str:
+    """A metadata cell as text ("" if missing; 2018.0 -> "2018")."""
+    if v is None or (isinstance(v, float) and v != v):
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+@lru_cache(maxsize=32)
+def _metadata_frame(path: str, mtime: float) -> pd.DataFrame:
+    df = pq.read_table(path).to_pandas()
+    df.columns = [str(c) for c in df.columns]
+    return df.apply(lambda s: s.map(_text)).astype(object)
+
+
+def _sample_datasets() -> dict[str, pd.DataFrame]:
+    """Every dataset with a metadata table the public may see: name -> its metadata as text,
+    without the columns an admin has hidden."""
+    frames = {}
+    for info in sorted(DATA_DIR.glob("*/info.json"), key=lambda p: p.parent.name.lower()):
+        name = info.parent.name
+        path = parquet_path(info.parent, "metadata")
+        if name.startswith(".") or not path.exists() or visibility.is_hidden(name):
+            continue
+        try:
+            md = _metadata_frame(str(path), path.stat().st_mtime)
+        except (OSError, ValueError):
+            continue  # being replaced right now
+        hidden = [c for c in visibility.hidden_columns(name) if c in md.columns]
+        frames[name] = md.drop(columns=hidden) if hidden else md
+    return frames
+
+
+class SampleFilter(BaseModel):
+    values: list[str] | None = None   # keep samples with one of these values ("" = empty)
+    min: float | None = None          # numeric categories
+    max: float | None = None
+    contains: str | None = None       # text categories, case-insensitive
+
+
+class MetaboliteRef(BaseModel):
+    dataset: str
+    metabolite: str                     # the feature table's `metabolite` value
 
 
 class SampleQuery(BaseModel):
-    samples: SampleFilter = Field(default_factory=SampleFilter)
-    columns: Optional[list[str]] = Field(None, description="Metadata columns to return (default: all)")
-    count_by: Optional[str] = Field(None, description="Also count the selected samples per value of this column")
-    limit: int = Field(10000, ge=0, le=100000)
+    datasets: list[str] | None = None  # omitted or empty: every dataset
+    search: str = ""                    # in the sample (file) name
+    filters: dict[str, SampleFilter] = {}
+    metabolite: MetaboliteRef | None = None  # add each sample's intensity of this feature (from /api/metabolites[/search])
+    detected_only: bool = False         # with `metabolite`: only samples where it was detected
+    points: bool = False                # also return every matching sample's coordinates
+    point_columns: list[str] = []       # with `points`: also each point's value in these metadata columns
+    sort: str | None = None             # "dataset", "intensity" or a column name
+    desc: bool = False
     offset: int = Field(0, ge=0)
+    limit: int = Field(50, ge=1, le=1000)
 
 
-@app.post("/datasets/{dataset_id}/samples/query", tags=["samples"])
-def query_samples(dataset_id: str, body: SampleQuery):
-    """Samples matching a filter, with their metadata."""
-    ab = store.abundance(dataset_id)
-    mask = sample_mask(dataset_id, body.samples)
-    chosen = [s for s, m in zip(ab.samples, mask) if m]
-    md = store.load(dataset_id, "metadata").drop_duplicates("sample").set_index("sample")
-    if body.columns:
-        for c in body.columns:
-            store.column_text(dataset_id, c)  # 422 on unknown columns
-        md = md[body.columns]
-    rows = md.reindex(chosen[body.offset: body.offset + body.limit]).reset_index()
-    out = {"dataset_id": dataset_id, "n_samples": len(chosen), "offset": body.offset, "samples": store.records(rows)}
-    if body.count_by:
-        vals = pd.Series(store.column_text(dataset_id, body.count_by)[mask])
-        out["counts"] = [{"value": k, "n_samples": int(v)} for k, v in vals.value_counts(dropna=False).items()]
-        out["counts"] = [{**c, "value": None if pd.isna(c["value"]) else c["value"]} for c in out["counts"]]
-    return out
+# ---- Feature intensities (metabolite filtering) --------------------------------
+# As the portal's _feature_filter_index: per dataset, one row per feature (row ID, m/z,
+# RT, annotation) and a sparse features x samples intensity matrix (only detections are
+# stored: feature tables are mostly zeros), over the samples the metadata lists.
+
+INTENSITY_COL = "\0intensity"
+_PEAK_SUFFIX = re.compile(r"\s+peak\s+(area|height)$", re.I)
+_MS_EXTENSION = re.compile(r"\.(mzml|mzxml|mzdata|mgf|raw|d|cdf|wiff)$", re.I)
 
 
-# ---------------------------------------------------------------------------
-# Features
-# ---------------------------------------------------------------------------
-
-@app.get("/datasets/{dataset_id}/features", tags=["features"])
-def get_features(
-    dataset_id: str,
-    annotated_only: bool = False,
-    search: Optional[str] = Query(None, description="Case-insensitive substring of the annotation name"),
-    sort: Literal["feature_id", "total_abundance", "mean_abundance"] = Query(
-        "feature_id", description="Abundance sorts are highest first"),
-    limit: int = Query(100, le=10000),
-    offset: int = 0,
-):
-    """Features (row ID, m/z, RT, annotation name), plus total and mean abundance across all
-    samples. For sample filters and more feature filters use POST /datasets/{id}/features/query."""
-    df = store.load(dataset_id, "features")
-    if sort != "feature_id":
-        df = df.sort_values(sort, ascending=False)
-    if annotated_only:
-        df = df[df["name"].notna()]
-    if search:
-        df = df[df["name"].fillna("").str.contains(search, case=False, regex=False)]
-    return {"total": len(df), "offset": offset, "features": store.records(df.iloc[offset: offset + limit])}
+def _sample_key(name: str) -> str:
+    """A sample's file name as both tables can be matched on: "A_1.mzML Peak area" and
+    "A_1.mzML" both give "a_1"."""
+    return _MS_EXTENSION.sub("", _PEAK_SUFFIX.sub("", str(name).strip())).lower()
 
 
-class FeatureQuery(BaseModel):
-    samples: SampleFilter = Field(default_factory=SampleFilter, description="Abundance stats are over these samples")
-    features: FeatureFilter = Field(default_factory=FeatureFilter)
-    sort: Literal["feature_id", "mz", "rt", "total_abundance", "mean_abundance", "n_detected"] = "total_abundance"
-    descending: bool = True
-    include_chemistry: bool = Field(False, description="Add formula, O/C, H/C, NOSC and compound classes")
-    limit: int = Field(100, ge=0, le=10000)
-    offset: int = Field(0, ge=0)
+def _mtimes(name: str) -> tuple:
+    folder = DATA_DIR / name
+    return tuple(p.stat().st_mtime if p.exists() else 0.0
+                 for p in (parquet_path(folder, t) for t in TABLES))
 
 
-@app.post("/datasets/{dataset_id}/features/query", tags=["features"])
-def query_features(dataset_id: str, body: FeatureQuery):
-    """Features matching a filter, with total/mean abundance and the number of samples each is
-    detected in, computed over the selected samples. Sorted and paged."""
-    feats = store.features_by_row(dataset_id)
-    total, detected, n_sel = feature_stats(dataset_id, body.samples)
-    fm = feature_mask(dataset_id, body.features, body.samples)
-    df = feats.loc[fm, [c for c in ("feature_id", "name", "mz", "rt") if c in feats.columns]].copy()
-    df["total_abundance"] = total[fm]
-    df["mean_abundance"] = total[fm] / n_sel if n_sel else np.nan
-    df["n_detected"] = detected[fm]
-    df = df.sort_values(body.sort, ascending=not body.descending, kind="stable")
-    page = df.iloc[body.offset: body.offset + body.limit]
-    if body.include_chemistry:
-        chem = store.load(dataset_id, "chemistry").drop_duplicates("feature_id")
-        extra = [c for c in chem.columns if c not in page.columns or c == "feature_id"]
-        extra = [c for c in extra if c != "total_abundance"]
-        page = page.merge(chem[extra], on="feature_id", how="left")
-    return {"dataset_id": dataset_id, "n_samples": n_sel, "total": len(df), "offset": body.offset,
-            "features": store.records(page)}
+_index_lock = threading.Lock()  # builds one at a time (a large one takes seconds and ~GB)
 
 
-@app.get("/datasets/{dataset_id}/annotations", tags=["features"])
-def get_annotations(dataset_id: str):
-    """Best library match per feature (name, score, adduct, SMILES...)."""
-    return store.records(store.load(dataset_id, "annotations"))
+def feature_index(name: str) -> dict | None:
+    with _index_lock:
+        return _feature_index(name, _mtimes(name))
 
 
-def _feature_meta(dataset_id: str, feature_id: int) -> dict:
-    f = store.load(dataset_id, "features").drop_duplicates("feature_id").set_index("feature_id")
-    if feature_id not in f.index:
-        raise HTTPException(404, f"Feature {feature_id} not in dataset '{dataset_id}'.")
-    row = f.loc[feature_id]
-    name = row.get("name")
-    return {"feature_id": feature_id, "name": None if pd.isna(name) else name,
-            "mz": float(row["mz"]), "rt": float(row["rt"])}
+def warm_feature_indexes() -> None:
+    """Build every dataset's index ahead of the first metabolite search."""
+    for info in DATA_DIR.glob("*/info.json"):
+        if not info.parent.name.startswith("."):
+            try:
+                feature_index(info.parent.name)
+            except Exception as e:  # e.g. replaced meanwhile; a request will retry
+                print(f"Could not index {info.parent.name}: {e}", file=sys.stderr)
 
 
-@app.get("/datasets/{dataset_id}/features/{feature_id}/abundance", tags=["features"])
-def get_feature_abundance(dataset_id: str, feature_id: int):
-    """Abundance of one feature in every sample, joined with that sample's metadata (incl. lat/lon)."""
-    meta = _feature_meta(dataset_id, feature_id)
-    samples = store.abundance(dataset_id).samples
-    values = store.read_abundance(dataset_id, [feature_id])[feature_id]
-    row = pd.DataFrame({"sample": samples, "abundance": values})
-    md = store.load(dataset_id, "metadata")
-    if "sample" in md.columns:
-        row = row.merge(md.drop_duplicates("sample"), on="sample", how="left")
-    return {**meta, "samples": store.records(row)}
+@lru_cache(maxsize=16)
+def _feature_index(name: str, mtimes: tuple) -> dict | None:
+    """None if the dataset has no feature table or none of its columns are the metadata's samples."""
+    folder = DATA_DIR / name
+    fpath, mpath = parquet_path(folder, "features"), parquet_path(folder, "metadata")
+    if not fpath.exists() or not mpath.exists():
+        return None
+    md = _metadata_frame(str(mpath), mpath.stat().st_mtime)
+    if "filename" not in md.columns:
+        return None
+    f = pq.ParquetFile(fpath)
+    columns = f.schema_arrow.names
+    by_key = {}
+    for c in columns:
+        by_key.setdefault(_sample_key(c), c)
+    samples, sample_cols, used = [], [], set()
+    for fn in md["filename"]:
+        c = by_key.get(_sample_key(fn)) if fn else None
+        if c and c not in used and c not in ("row ID", "row m/z", "row retention time", "metabolite"):
+            used.add(c)
+            samples.append(fn)
+            sample_cols.append(c)
+    if not sample_cols:
+        return None
+
+    key_cols = [c for c in ("metabolite", "row ID", "row m/z", "row retention time") if c in columns]
+    keys, blocks = [], []
+    for i in range(f.num_row_groups):   # a row group at a time: the dense table never is in memory whole
+        t = f.read_row_group(i, columns=key_cols + sample_cols)
+        keys.append(t.select(key_cols).to_pandas())
+        values = t.select(sample_cols).to_pandas().apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        blocks.append(sparse.csr_matrix(np.where(values > 0, values, 0.0)))  # NaN, 0: not detected
+        del t, values
+    intensities = sparse.vstack(blocks).tocsr()
+    k = pd.concat(keys, ignore_index=True)
+
+    def text(col):
+        return k[col].map(_text) if col in k.columns else pd.Series([""] * len(k))
+
+    row_id = text("row ID")
+    metabolite = text("metabolite").where(text("metabolite") != "", row_id)
+    names = compound_names(parquet_path(folder, "annotations"))
+    annotation = row_id.map(names).fillna("")
+    features = pd.DataFrame({
+        "metabolite": metabolite, "row_id": row_id,
+        "mz": pd.to_numeric(k.get("row m/z"), errors="coerce") if "row m/z" in k else np.nan,
+        "rt": pd.to_numeric(k.get("row retention time"), errors="coerce") if "row retention time" in k else np.nan,
+        "annotation": annotation,
+    })
+    # for the metabolite search: row IDs and annotations match as lower-cased substrings
+    search = {"row_id": row_id.str.strip().str.lower(), "annotation": annotation.str.lower()}
+    detected = intensities.copy()
+    detected.data = np.ones_like(detected.data, dtype=np.int32)
+    order = sorted(range(len(features)), key=lambda i: _natural_key(row_id.iat[i]))
+    return {"features": features, "search": search, "intensities": intensities, "detected": detected,
+            "order": np.array(order, dtype=np.int64),
+            "detected_count": np.asarray(detected.sum(axis=1)).ravel(),
+            "samples": samples, "sample_pos": {s: i for i, s in enumerate(samples)},
+            "position": {m: i for i, m in enumerate(metabolite)}}
 
 
-@app.get("/datasets/{dataset_id}/abundance", tags=["features"])
-def get_abundance_matrix(
-    dataset_id: str,
-    feature_ids: str = Query(..., description="Comma-separated feature IDs, e.g. 1,2,3"),
-):
-    """Abundance matrix for selected features (rows) x all samples (columns)."""
+def _allowed(index: dict, filenames) -> np.ndarray:
+    allowed = np.zeros(len(index["samples"]), dtype=bool)
+    pos = [index["sample_pos"][f] for f in filenames if f in index["sample_pos"]]
+    allowed[pos] = True
+    return allowed
+
+
+@lru_cache(maxsize=32)
+def _coordinates(name: str, mtime: float) -> dict[str, tuple[float, float]]:
+    """filename -> (lat, lon), from the columns the import found (info.json)."""
+    folder = DATA_DIR / name
+    info = json.loads((folder / "info.json").read_text())
+    path = parquet_path(folder, "metadata")
+    md = _metadata_frame(str(path), path.stat().st_mtime)
+    lat_col, lon_col = info.get("lat_col"), info.get("lon_col")
+    if "filename" not in md.columns or lat_col not in md.columns or lon_col not in md.columns:
+        return {}
+    lat, lon = pd.to_numeric(md[lat_col], errors="coerce"), pd.to_numeric(md[lon_col], errors="coerce")
+    ok = lat.between(-90, 90) & lon.between(-180, 180)
+    return {f: (round(a, 5), round(b, 5)) for f, a, b in zip(md["filename"][ok], lat[ok], lon[ok])}
+
+
+def _natural_key(value: str):
     try:
-        ids = [int(x) for x in feature_ids.split(",") if x.strip()]
+        return (0, float(value), "")
     except ValueError:
-        raise HTTPException(422, "feature_ids must be comma-separated integers, e.g. 1,2,3")
-    if len(ids) > 1000:
-        raise HTTPException(422, "At most 1000 feature_ids per request.")
-    rows = store.read_abundance(dataset_id, ids)
-    found = [i for i in ids if i in rows]
-    return {"features": found, "samples": store.abundance(dataset_id).samples, "data": [rows[i] for i in found]}
+        return (1 if value else 2, 0.0, value.lower())
 
 
-# ---------------------------------------------------------------------------
-# Plot data. Each POST /plots/... endpoint takes a sample filter (and where it makes
-# sense a feature filter) and returns the data behind one kind of plot. The GET
-# endpoints are the older, simpler forms of the same thing.
-# ---------------------------------------------------------------------------
+def _filter_samples(q: SampleQuery) -> dict:
+    available = _sample_datasets()
+    unknown = [n for n in q.datasets or [] if n not in available]
+    if unknown:
+        raise HTTPException(404, f"No dataset with metadata named {', '.join(map(repr, unknown))}.")
+    wanted = set(q.datasets or available)
+    names = [n for n in available if n in wanted]
+    if not names:
+        raise HTTPException(404, "There are no datasets with metadata yet.")
 
-def _values_per_sample(dataset_id: str, feature_id: Optional[int], ff: Optional[FeatureFilter],
-                       sf: Optional[SampleFilter]) -> tuple[np.ndarray, np.ndarray, dict]:
-    """(summed peak area, number of selected features detected) per sample (abundance order)."""
-    ab = store.abundance(dataset_id)
-    if feature_id is not None:
-        meta = _feature_meta(dataset_id, feature_id)
-        v = ab.matrix[ab.row[feature_id]].toarray().ravel().astype(float)
-        return v, (v > 0).astype(int), {**meta, "n_features": 1}
-    fm = feature_mask(dataset_id, ff, sf)
-    if not fm.any():
-        raise HTTPException(422, "The feature filter matches no features.")
-    sub = ab.matrix[np.flatnonzero(fm)]
-    n = len(ab.samples)
-    sums = np.bincount(sub.indices, weights=sub.data, minlength=n).astype(float)
-    det = np.bincount(sub.indices, minlength=n)
-    return sums, det, {"n_features": int(fm.sum())}
+    # the categories: the metadata columns every selected dataset has
+    first = available[names[0]]
+    common = [c for c in first.columns if all(c in available[n].columns for n in names[1:])]
+    df = pd.concat([available[n][common].assign(**{DATASET_COL: n}) for n in names], ignore_index=True)
+    sample_col = "filename" if "filename" in common else None
 
+    categories, numeric = {}, {}
+    for c in common:
+        if c == sample_col:  # pick individual samples, however many there are
+            categories[c] = {"column": c, "kind": "values"}
+            continue
+        filled = df[c][df[c] != ""]
+        distinct = filled.nunique()
+        if distinct <= VALUE_LIST_MAX:
+            categories[c] = {"column": c, "kind": "values"}
+            continue
+        num = pd.to_numeric(df[c], errors="coerce")
+        if len(filled) and num.notna().sum() >= 0.9 * len(filled):
+            numeric[c] = num
+            categories[c] = {"column": c, "kind": "range", "min": float(num.min()), "max": float(num.max())}
+        else:
+            categories[c] = {"column": c, "kind": "text", "distinct": int(distinct)}
 
-class MapRequest(BaseModel):
-    samples: SampleFilter = Field(default_factory=SampleFilter)
-    feature_id: Optional[int] = Field(None, description="Value = this feature's peak area")
-    features: Optional[FeatureFilter] = Field(None, description="Value = summed peak area of these features")
-    color_by: Optional[str] = Field(None, description="Metadata column returned with each point")
-    include_columns: list[str] = Field(default_factory=list, description="More metadata columns per point")
+    masks = {}
+    for col, f in q.filters.items():
+        if col not in categories:
+            continue  # not shared by the selected datasets
+        m = pd.Series(True, index=df.index)
+        if f.values is not None:
+            m &= df[col].isin(f.values)
+        if col in numeric and f.min is not None:
+            m &= numeric[col] >= f.min
+        if col in numeric and f.max is not None:
+            m &= numeric[col] <= f.max
+        if f.contains:
+            m &= df[col].str.contains(f.contains, case=False, regex=False)
+        masks[col] = m
+    if q.search.strip() and sample_col:
+        masks["\0search"] = df[sample_col].str.contains(q.search.strip(), case=False, regex=False)
 
+    def all_but(skip):
+        m = pd.Series(True, index=df.index)
+        for col, mask in masks.items():
+            if col != skip:
+                m &= mask
+        return m
 
-@app.post("/datasets/{dataset_id}/plots/map", tags=["plots"])
-def plot_map(dataset_id: str, body: MapRequest):
-    """Points for a map: every selected sample with coordinates, with `value` (peak area of
-    `feature_id`, or summed over the `features` filter; null if neither is given) and
-    `n_detected` (how many of those features it contains)."""
-    sf = body.samples.model_copy(update={"has_coordinates": True})
-    mask = sample_mask(dataset_id, sf)
-    ab = store.abundance(dataset_id)
-    out = {"dataset_id": dataset_id, "n_samples": int(mask.sum()), "color_by": body.color_by}
-    df = pd.DataFrame({"sample": np.array(ab.samples, dtype=object)[mask],
-                       "latitude": store.column_number(dataset_id, "latitude")[mask],
-                       "longitude": store.column_number(dataset_id, "longitude")[mask]})
-    if body.feature_id is not None or body.features is not None:
-        v, det, meta = _values_per_sample(dataset_id, body.feature_id, body.features, body.samples)
-        df["value"], df["n_detected"] = v[mask], det[mask]
-        out.update(meta)
-    for c in ([body.color_by] if body.color_by else []) + body.include_columns:
-        df[c] = store.column_text(dataset_id, c)[mask]
-    if body.color_by:
-        out["color_by_numeric"] = store.is_numeric(df[body.color_by])
-        if out["color_by_numeric"]:
-            df[body.color_by] = pd.to_numeric(df[body.color_by], errors="coerce")
-    out["points"] = store.records(df)
-    return out
+    # for each value, how many samples it would leave given the other filters
+    for c, cat in categories.items():
+        if cat["kind"] == "values":
+            counts = df.loc[all_but(c), c].value_counts()
+            cat["values"] = [{"value": v, "count": int(counts.get(v, 0))}
+                             for v in sorted(df[c].unique(), key=_natural_key)]
 
+    chosen = df[all_but(None)]
+    intensity, columns = None, [DATASET_COL, *common]
+    if q.metabolite:
+        intensity, chosen = _add_intensity(q, chosen, names)
+        if intensity.get("found"):
+            columns.append(INTENSITY_COL)
+            numeric[INTENSITY_COL] = None
+    if q.sort == "dataset" or q.sort in common or (q.sort == "intensity" and INTENSITY_COL in columns):
+        col = {"dataset": DATASET_COL, "intensity": INTENSITY_COL}.get(q.sort, q.sort)
+        if col == INTENSITY_COL:
+            key = None
+        elif col in numeric:
+            key = lambda s: pd.to_numeric(s, errors="coerce")
+        else:
+            key = lambda s: s.str.lower()
+        chosen = chosen.sort_values(col, key=key, ascending=not q.desc, kind="stable", na_position="last")
 
-def _boxplot(dataset_id: str, values: np.ndarray, mask: np.ndarray, group_by: str, max_groups: int,
-             include_values: bool, meta: dict) -> dict:
-    ab = store.abundance(dataset_id)
-    labels = store.column_text(dataset_id, group_by)
-    df = pd.DataFrame({"sample": ab.samples, "value": values, "group": labels})[mask].dropna(subset=["group"])
-    groups = {k: g for k, g in df.groupby("group")}
-    names = sorted(groups, key=lambda k: -len(groups[k]))
-    shown = names[:max_groups]
+    points = None
+    point_columns = [c for c in dict.fromkeys(q.point_columns) if c in common]
+    if q.points:
+        coords = {n: _coordinates(n, parquet_path(DATA_DIR / n, "metadata").stat().st_mtime) for n in names}
+        has_int = INTENSITY_COL in columns
+        extra = chosen[point_columns].itertuples(index=False, name=None) if point_columns else [()] * len(chosen)
+        points = []
+        for ds, fn, value, values in zip(chosen[DATASET_COL], chosen[sample_col] if sample_col else [""] * len(chosen),
+                                         chosen[INTENSITY_COL] if has_int else [None] * len(chosen), extra):
+            c = coords[ds].get(fn)
+            if c:
+                points.append([c[0], c[1], names.index(ds), fn,
+                               None if value is None or value != value else float(value), *values])
+
+    per_dataset = chosen[DATASET_COL].value_counts()
     return {
-        "dataset_id": dataset_id, **meta, "group_by": group_by, "n_samples": int(mask.sum()),
-        "n_groups": len(names), "groups_shown": len(shown),
-        "n_samples_missing_group": int(mask.sum()) - len(df),
-        "groups": [
-            {"group": k, **analysis.box_stats(groups[k]["value"]),
-             **({"values": groups[k]["value"].tolist(), "samples": groups[k]["sample"].tolist()} if include_values else {})}
-            for k in shown
-        ],
-        "test": analysis.compare_groups({k: groups[k]["value"].to_numpy() for k in shown}),
+        "datasets": [{"dataset_name": n, "samples": len(f), "selected": n in names,
+                      "matching": int(per_dataset.get(n, 0)) if n in names else None}
+                     for n, f in available.items()],
+        "sample_column": sample_col,
+        "categories": [{**cat, "active": c in masks} for c, cat in categories.items()],
+        "ignored_filters": [c for c in q.filters if c not in categories],
+        "total": len(chosen),
+        "columns": ["dataset", *common, *(["intensity"] if INTENSITY_COL in columns else [])],
+        "metabolite": intensity,
+        "points": points,
+        "point_columns": point_columns if q.points else [],
+        "selected_datasets": names,
+        "frame": chosen[columns],
     }
 
 
-@app.get("/datasets/{dataset_id}/features/{feature_id}/boxplot", tags=["plots"])
-def feature_boxplot(
-    dataset_id: str,
-    feature_id: int,
-    group_by: str = Query(..., description="Metadata column whose values form the boxes"),
-    max_groups: int = Query(30, ge=2, le=200, description="Largest groups kept; the test uses the same groups"),
-    include_values: bool = Query(True, description="Include each sample's value (for drawing points)"),
+def _add_intensity(q: SampleQuery, chosen: pd.DataFrame, names: list[str]) -> tuple[dict, pd.DataFrame]:
+    """Each sample's intensity of the chosen feature: 0 if not detected, missing for a
+    sample of another dataset (or one the feature table lacks)."""
+    ref = q.metabolite
+    index = feature_index(ref.dataset) if ref.dataset in names and "filename" in chosen.columns else None
+    pos = index["position"].get(ref.metabolite) if index else None
+    if pos is None:
+        return {"dataset": ref.dataset, "metabolite": ref.metabolite, "found": False}, chosen
+    row = index["intensities"].getrow(pos)
+    values = dict(zip((index["samples"][i] for i in row.indices), row.data.tolist()))
+    measured = (chosen[DATASET_COL] == ref.dataset) & chosen["filename"].isin(index["sample_pos"])
+    value = pd.Series(np.nan, index=chosen.index)
+    value[measured] = chosen.loc[measured, "filename"].map(lambda f: values.get(f, 0.0))
+    chosen = chosen.assign(**{INTENSITY_COL: value})
+    if q.detected_only:
+        chosen = chosen[value > 0]
+        value = value[value > 0]
+    found = value[value > 0]
+    feat = index["features"].iloc[pos]
+    return {"dataset": ref.dataset, "metabolite": ref.metabolite, "found": True,
+            "row_id": feat["row_id"], "mz": _num(feat["mz"]), "rt": _num(feat["rt"]),
+            "annotation": feat["annotation"] or None,
+            "measured": int(measured.sum()), "detected": len(found),
+            "min": _num(found.min()) if len(found) else None, "max": _num(found.max()) if len(found) else None}, chosen
+
+
+def _num(v):
+    return None if v is None or v != v else float(v)
+
+
+def _pick_datasets(wanted: list[str] | None, available) -> list[str]:
+    """The datasets named in `wanted` (all of `available` if none), in `available`'s order;
+    404 for a name it lacks."""
+    unknown = [n for n in wanted or [] if n not in available]
+    if unknown:
+        raise HTTPException(404, f"No dataset named {', '.join(map(repr, unknown))}.")
+    return [n for n in available if not wanted or n in wanted]
+
+
+@app.get("/api/samples")
+def list_samples(
+    dataset: list[str] | None = Query(None, description="only these datasets (repeat for several); default: all"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
 ):
-    """Metabolite box plot over all samples (POST /plots/boxplot adds filters)."""
-    v, _, meta = _values_per_sample(dataset_id, feature_id, None, None)
-    return _boxplot(dataset_id, v, sample_mask(dataset_id, None), group_by, max_groups, include_values, meta)
+    """Every sample of the saved datasets, unfiltered: one object per metadata row, with
+    its `dataset` and that dataset's own metadata columns (datasets' columns differ).
+    By dataset, then by sample name (`filename`) in natural order. To filter them, use
+    POST /api/samples/search."""
+    available = _sample_datasets()
+    names = _pick_datasets(dataset, available)
+    total = sum(len(available[n]) for n in names)
+    out, skip = [], offset
+    for n in names:
+        md = available[n]
+        if skip >= len(md):
+            skip -= len(md)
+            continue
+        if "filename" in md.columns:
+            md = md.iloc[sorted(range(len(md)), key=lambda i: _natural_key(md["filename"].iat[i]))]
+        page = md.iloc[skip: skip + limit - len(out)]
+        out.extend({"dataset": n, **row} for row in page.to_dict("records"))
+        skip = 0
+        if len(out) >= limit:
+            break
+    return {"total": total, "offset": offset, "samples": out}
 
 
-class BoxplotRequest(BaseModel):
-    samples: SampleFilter = Field(default_factory=SampleFilter)
-    feature_id: Optional[int] = Field(None, description="One feature (or give `features`)")
-    features: Optional[FeatureFilter] = Field(None, description="Sum of these features' peak areas per sample")
-    group_by: str = Field(..., description="Metadata column whose values form the boxes")
-    max_groups: int = Field(30, ge=2, le=200)
-    include_values: bool = True
+@app.post("/api/samples/search")
+def query_samples(q: SampleQuery):
+    """Samples (metadata rows) of the chosen datasets, filtered by metadata category.
+
+    The categories are the metadata columns that every chosen dataset has (all of one
+    dataset's columns when just one is chosen), plus the sample name (`filename`), whose
+    values are the individual samples. A category is filtered by picking
+    `values` (at most 100 distinct values; each comes with the number of samples it would
+    leave given the other filters), a `min`/`max` (numeric) or `contains` (other text).
+    Filters on columns the chosen datasets don't share are ignored and listed in
+    `ignored_filters`. Returns a page of the matching samples.
+
+    With `metabolite` ({dataset, metabolite}, from /api/metabolites or its /search), each sample gets
+    its `intensity` of that feature (0 = not detected; null for other datasets' samples),
+    and `metabolite` in the reply has the detected count and min/max intensity.
+    `points: true` adds [lat, lon, dataset index (in `selected_datasets`), filename,
+    intensity, then the values of `point_columns`] for every matching sample with coordinates."""
+    r = _filter_samples(q)
+    page = r.pop("frame").iloc[q.offset: q.offset + q.limit]
+    rows = page.astype(object).where(page.notna(), None).values.tolist()  # NaN -> null
+    return {**r, "offset": q.offset, "rows": rows}
 
 
-@app.post("/datasets/{dataset_id}/plots/boxplot", tags=["plots"])
-def plot_boxplot(dataset_id: str, body: BoxplotRequest):
-    """Metabolite box plot: peak area of one feature (or the sum over a feature filter) per
-    group of a metadata column, over the selected samples, with quartiles per group and a
-    Kruskal-Wallis test (Mann-Whitney U for two groups)."""
-    if (body.feature_id is None) == (body.features is None):
-        raise HTTPException(422, "Give exactly one of `feature_id` or `features`.")
-    mask = sample_mask(dataset_id, body.samples)
-    require_samples(mask)
-    v, _, meta = _values_per_sample(dataset_id, body.feature_id, body.features, body.samples)
-    return _boxplot(dataset_id, v, mask, body.group_by, body.max_groups, body.include_values, meta)
+class MetaboliteSearch(BaseModel):
+    samples: SampleQuery = Field(default_factory=SampleQuery)  # as POST /api/samples/search; default: every sample
+    row_id: str = ""                    # substring of the row ID; empty = any
+    mz: float | None = Field(None, gt=0)  # m/z within mz_tolerance of this
+    mz_tolerance: float = Field(10, gt=0)
+    mz_unit: Literal["ppm", "da"] = "ppm"
+    rt_min: float | None = None         # retention time window (minutes, as the feature table)
+    rt_max: float | None = None
+    annotation: str = ""                # substring of the annotation name, case-insensitive
+    annotated_only: bool = False
+    offset: int = Field(0, ge=0)        # of the metabolites (`samples` pages its own)
+    limit: int = Field(100, ge=1, le=1000)
 
 
-def _van_krevelen(dataset_id: str, sf: Optional[SampleFilter], ff: Optional[FeatureFilter], meta: dict) -> dict:
-    chem = store.load(dataset_id, "chemistry").copy()
-    cm = chem_rows(dataset_id, ff, sf)
-    if sf is None or sf.is_empty():
-        chem["abundance"] = chem["total_abundance"]
-        n_samples = len(store.abundance(dataset_id).samples)
-    else:
-        mask = sample_mask(dataset_id, sf)
-        require_samples(mask)
-        A = store.chem_abundance(dataset_id)[:, mask]
-        chem["abundance"] = A.sum(axis=1).astype(float)
-        chem["n_samples_detected"] = (A > 0).sum(axis=1)
-        cm &= chem["abundance"].to_numpy() > 0
-        n_samples = int(mask.sum())
-    chem = chem[cm].drop(columns=["total_abundance"])
-    return {
-        "dataset_id": dataset_id, **meta, "n_samples": n_samples,
-        "n_features": len(chem), "x": "o_c", "y": "h_c", "regions": analysis.VK_REGIONS,
-        "class_counts": {k: int(v) for k, v in chem["compound_class"].value_counts().items()},
-        "features": store.records(chem),
-    }
+def _dataset_names() -> list[str]:
+    """Every saved dataset the public may see, by name."""
+    return sorted((i.parent.name for i in DATA_DIR.glob("*/info.json")
+                   if not i.parent.name.startswith(".") and not visibility.is_hidden(i.parent.name)),
+                  key=str.lower)
 
 
-@app.get("/datasets/{dataset_id}/van-krevelen", tags=["plots"])
-def van_krevelen(
-    dataset_id: str,
-    group_by: Optional[str] = Query(None, description="Metadata column to restrict samples by (with `group`)"),
-    group: Optional[str] = Query(None, description="Value of `group_by`: only features detected in these samples"),
+@app.get("/api/metabolites")
+def list_metabolites(
+    dataset: list[str] | None = Query(None, description="only these datasets (repeat for several); default: all"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
 ):
-    """Van Krevelen data: O/C and H/C of every annotated feature with a molecular formula,
-    with NOSC, compound class (regions in `regions`) and NPClassifier / ClassyFire classes.
-    `abundance` is the total peak area (in the chosen samples, if any)."""
-    if group_by and group is None:
-        raise HTTPException(422, "Give `group` (a value of the group_by column) together with `group_by`.")
-    sf = SampleFilter(where={group_by: [group]}) if group_by else None
-    return _van_krevelen(dataset_id, sf, None, {"group_by": group_by, "group": group})
+    """Every feature (metabolite) of the saved datasets, unfiltered: `row_id`, `mz`, `rt`,
+    `annotation`, and `detected` of the dataset's `measured` samples. By dataset, then by
+    row ID. Datasets whose feature table can't be matched to their metadata's samples are
+    listed in `datasets_without_features`. To filter them, use POST /api/metabolites/search."""
+    names = _pick_datasets(dataset, _dataset_names())
+    indexes, without = {}, []
+    for n in names:
+        index = feature_index(n)
+        if index is None:
+            without.append(n)
+        else:
+            indexes[n] = index
+    total = sum(len(i["features"]) for i in indexes.values())
+    out, skip = [], offset
+    for n, index in indexes.items():
+        size = len(index["features"])
+        if skip >= size:
+            skip -= size
+            continue
+        positions = index["order"][skip: skip + limit - len(out)]
+        feats = index["features"].iloc[positions]
+        for pos, f in zip(positions.tolist(), feats.itertuples(index=False)):
+            out.append({"dataset": n, "metabolite": f.metabolite, "row_id": f.row_id,
+                        "mz": _num(f.mz), "rt": _num(f.rt), "annotation": f.annotation or None,
+                        "detected": int(index["detected_count"][pos]), "measured": len(index["samples"])})
+        skip = 0
+        if len(out) >= limit:
+            break
+    return {"total": total, "offset": offset, "datasets_without_features": without, "metabolites": out}
 
 
-class VanKrevelenRequest(BaseModel):
-    samples: SampleFilter = Field(default_factory=SampleFilter)
-    features: FeatureFilter = Field(default_factory=FeatureFilter)
+@app.post("/api/metabolites/search")
+def search_metabolites(q: MetaboliteSearch):
+    """Features (metabolites) detected in the samples `samples` (a POST /api/samples/search
+    body; only its dataset, search and filter fields count) keeps, matching
+    `row_id` (substring), `mz` (within `mz_tolerance` ppm or Da, as `mz_unit`), `rt_min`/`rt_max`
+    (retention time window) and `annotation` (substring, case-insensitive); unset = any.
+    Most widely detected first: `detected` of the `measured` filtered samples, with the
+    highest intensity among them. Searches every dataset's features (of the datasets
+    chosen); page through them all with `offset` and `limit`. Pass one's `dataset` and
+    `metabolite` to /api/samples/search as `metabolite` for every sample's intensity."""
+    r = _filter_samples(q.samples.model_copy(update={"metabolite": None, "points": False, "sort": None}))
+    chosen = r["frame"]
+    matches, measured, without, allowed_by_dataset = [], {}, [], {}
+    for name in r["selected_datasets"]:
+        index = feature_index(name)
+        if index is None:
+            without.append(name)
+            continue
+        allowed = _allowed(index, chosen.loc[chosen[DATASET_COL] == name, "filename"]) \
+            if "filename" in chosen.columns else np.zeros(0, bool)
+        if not allowed.any():
+            continue
+        measured[name] = int(allowed.sum())
+        allowed_by_dataset[name] = allowed
+        counts = index["detected"] @ allowed.astype(np.int32)
+        mask = counts > 0
+        feats = index["features"]
+        if q.row_id.strip():
+            mask &= index["search"]["row_id"].str.contains(q.row_id.strip().lower(), regex=False).to_numpy()
+        if q.mz is not None:
+            tol = q.mz * q.mz_tolerance / 1e6 if q.mz_unit == "ppm" else q.mz_tolerance
+            mask &= ((feats["mz"] - q.mz).abs() <= tol).to_numpy()   # NaN m/z: never
+        if q.rt_min is not None:
+            mask &= (feats["rt"] >= q.rt_min).to_numpy()
+        if q.rt_max is not None:
+            mask &= (feats["rt"] <= q.rt_max).to_numpy()
+        if q.annotation.strip():
+            mask &= index["search"]["annotation"].str.contains(q.annotation.strip().lower(), regex=False).to_numpy()
+        if q.annotated_only:
+            mask &= (index["features"]["annotation"] != "").to_numpy()
+        positions = np.flatnonzero(mask)
+        names = index["features"]["metabolite"].to_numpy()[positions]
+        matches.extend(zip(counts[positions].tolist(), names.tolist(), [name] * len(positions),
+                           positions.tolist()))
+    matches.sort(key=lambda m: (-m[0], m[1]))
+
+    out = []
+    for count, metabolite, name, pos in matches[q.offset: q.offset + q.limit]:
+        index = feature_index(name)
+        allowed = allowed_by_dataset[name]
+        row = index["intensities"].getrow(pos)
+        values = row.data[allowed[row.indices]]
+        feat = index["features"].iloc[pos]
+        out.append({"dataset": name, "metabolite": metabolite, "row_id": feat["row_id"],
+                    "mz": _num(feat["mz"]), "rt": _num(feat["rt"]), "annotation": feat["annotation"] or None,
+                    "detected": count, "measured": measured[name],
+                    "max_intensity": float(values.max()) if len(values) else None})
+    return {"total": len(matches), "offset": q.offset, "samples": r["total"], "measured": measured,
+            "datasets_without_features": without, "metabolites": out}
 
 
-@app.post("/datasets/{dataset_id}/plots/van-krevelen", tags=["plots"])
-def plot_van_krevelen(dataset_id: str, body: VanKrevelenRequest):
-    """Van Krevelen data for the selected samples (features detected there, with their
-    abundance there) and metabolites."""
-    return _van_krevelen(dataset_id, body.samples, body.features, {})
-
-
-def _carbon_oxidation(dataset_id: str, sf: Optional[SampleFilter], ff: Optional[FeatureFilter],
-                      group_by: Optional[str], max_groups: int) -> dict:
-    chem = store.load(dataset_id, "chemistry")
-    ab = store.abundance(dataset_id)
-    mask = sample_mask(dataset_id, sf)
-    require_samples(mask)
-    sc = store.load(dataset_id, "sample_chemistry").drop_duplicates("sample").set_index("sample").reindex(ab.samples)
-    if ff is not None and not ff.is_empty():
-        cm = chem_rows(dataset_id, ff, sf)
-        A = store.chem_abundance(dataset_id)[cm].astype(np.float64)
-        totals = A.sum(axis=0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            for k in ("nosc", "o_c", "h_c"):
-                sc[f"{k}_weighted"] = np.where(totals > 0, (chem.loc[cm, k].to_numpy()[:, None] * A).sum(axis=0) / totals, np.nan)
-        sc["n_formula_features"] = (A > 0).sum(axis=0)
-        chem = chem[cm]
-    sc = sc.reset_index().rename(columns={"index": "sample"})[mask]
-    out = {
-        "dataset_id": dataset_id, "formula": "NOSC = 4 - (4C + H - 3N - 2O + 5P - 2S) / C",
-        "n_samples": int(mask.sum()),
-        "features": store.records(chem[["feature_id", "name", "formula", "mz", "nosc", "compound_class", "total_abundance"]]),
-    }
-    if group_by:
-        sc[group_by] = store.column_text(dataset_id, group_by)[mask]
-        valid = sc.dropna(subset=["nosc_weighted", group_by])
-        groups = {k: v["nosc_weighted"].to_numpy() for k, v in valid.groupby(group_by)}
-        names = sorted(groups, key=lambda k: -len(groups[k]))
-        shown = names[:max_groups]
-        out.update({
-            "group_by": group_by, "n_groups": len(names), "groups_shown": len(shown),
-            "groups": [{"group": k, **analysis.box_stats(groups[k], count_detected=False), "values": groups[k].tolist()} for k in shown],
-            "test": analysis.compare_groups({k: groups[k] for k in shown}),
-            "n_samples_missing_group": int(sc[group_by].isna().sum()),
-        })
-    out["samples"] = store.records(sc)
-    return out
-
-
-@app.get("/datasets/{dataset_id}/carbon-oxidation", tags=["plots"])
-def carbon_oxidation(
-    dataset_id: str,
-    group_by: Optional[str] = Query(None, description="Metadata column to compare sample NOSC across"),
-    max_groups: int = Query(30, ge=2, le=200),
+@app.get("/api/samples/metadata")
+def sample_metadata(
+    dataset: str = Query(..., description="the sample's dataset"),
+    sample: str = Query(..., description="the sample's filename, as in its metadata"),
 ):
-    """Nominal oxidation state of carbon (NOSC = 4 - (4C + H - 3N - 2O + 5P - 2S) / C).
-
-    - `features`: NOSC per annotated feature with a formula.
-    - `samples`: per sample, the abundance-weighted mean NOSC (and O/C, H/C) over those features.
-    - with `group_by`: box-plot statistics of the per-sample NOSC in each group, plus a
-      Kruskal-Wallis test (Mann-Whitney U for two groups)."""
-    return _carbon_oxidation(dataset_id, None, None, group_by, max_groups)
-
-
-class CarbonOxidationRequest(BaseModel):
-    samples: SampleFilter = Field(default_factory=SampleFilter)
-    features: FeatureFilter = Field(default_factory=FeatureFilter, description="Per-sample NOSC is weighted over these features")
-    group_by: Optional[str] = None
-    max_groups: int = Field(30, ge=2, le=200)
+    """One sample's metadata: every column of its dataset's metadata table an admin hasn't
+    hidden ("" = no value)."""
+    path = parquet_path(public_dataset_dir(dataset), "metadata")
+    if not path.exists():
+        raise HTTPException(404, f"Dataset '{dataset}' has no metadata table.")
+    md = _metadata_frame(str(path), path.stat().st_mtime)
+    rows = md[md["filename"] == sample] if "filename" in md.columns else md.iloc[0:0]
+    if rows.empty:
+        raise HTTPException(404, f"{dataset} has no sample '{sample}'.")
+    hidden = set(visibility.hidden_columns(dataset))
+    metadata = {column: value for column, value in rows.iloc[0].to_dict().items() if column not in hidden}
+    return {"dataset": dataset, "sample": sample, "metadata": metadata}
 
 
-@app.post("/datasets/{dataset_id}/plots/carbon-oxidation", tags=["plots"])
-def plot_carbon_oxidation(dataset_id: str, body: CarbonOxidationRequest):
-    """Carbon oxidation state for the selected samples, with per-sample NOSC weighted over
-    the selected metabolites."""
-    return _carbon_oxidation(dataset_id, body.samples, body.features, body.group_by, body.max_groups)
+@app.get("/api/samples/metabolites")
+def sample_metabolites(
+    dataset: str = Query(..., description="the sample's dataset"),
+    sample: str = Query(..., description="the sample's filename, as in its metadata"),
+):
+    """The features (metabolites) detected in one sample, most intense first: `metabolite`,
+    `row_id`, `mz`, `rt`, `annotation` and the sample's `intensity`. Read straight from the
+    dataset's intensity matrix, so it is quick even for a sample with many features."""
+    public_dataset_dir(dataset)
+    index = feature_index(dataset)
+    if index is None:
+        raise HTTPException(422, f"{dataset} has no feature intensities matched to its metadata's samples.")
+    column = index["sample_pos"].get(sample)
+    if column is None:
+        raise HTTPException(404, f"{dataset} has no sample '{sample}' in its feature table.")
+    detected = index["intensities"][:, column].tocoo()
+    order = np.argsort(-detected.data, kind="stable")
+    positions, intensities = detected.row[order], detected.data[order]
+    feats = index["features"].iloc[positions]
+    metabolites = [{"metabolite": f.metabolite, "row_id": f.row_id, "mz": _num(f.mz), "rt": _num(f.rt),
+                    "annotation": f.annotation or None, "intensity": float(value)}
+                   for f, value in zip(feats.itertuples(index=False), intensities)]
+    # JSONResponse skips FastAPI's generic encoder, which is slow for a sample with thousands of features
+    return JSONResponse({"dataset": dataset, "sample": sample, "total": len(metabolites), "metabolites": metabolites})
 
 
-@store.versioned(32)
-def _pcoa_subset(dataset_id: str, key: str) -> dict:
-    base = store.pcoa_base(dataset_id)
-    sf = SampleFilter.model_validate_json(key)
-    if sf.is_empty():
-        return {"samples": base["samples"], "coords": np.asarray(base["coords"]),
-                "proportion_explained": base["proportion_explained"], "index": np.arange(len(base["samples"]))}
-    ab = store.abundance(dataset_id)
-    mask = sample_mask(dataset_id, sf)
-    idx = np.array([i for i, s in enumerate(base["samples"]) if mask[ab.sample_pos[s]]], dtype=np.int64)
-    if len(idx) < 3:
-        raise HTTPException(422, f"Only {len(idx)} of the selected samples are in the PCoA; it needs at least 3.")
-    D = store.distance(dataset_id)[np.ix_(idx, idx)]
-    coords, explained = analysis.pcoa(D, dims=10)
-    return {"samples": [base["samples"][i] for i in idx], "coords": coords,
-            "proportion_explained": [float(x) for x in explained], "index": idx}
+# ---- Statistics dashboard ------------------------------------------------------
+# The old portal's four analyses (stats.py), each run here. For the dashboard the result also
+# comes with its figures, tables, summary and caveats (report.py).
+
+_stats_lock = threading.Lock()
+_distance_cache: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
+_result_cache: "OrderedDict[tuple, stats.Result]" = OrderedDict()
 
 
-@store.versioned(32)
-def _permanova_cached(dataset_id: str, key: str, group_by: str, permutations: int) -> dict:
-    sub = _pcoa_subset(dataset_id, key)
-    groups = store.sample_values(dataset_id, group_by, sub["samples"])
-    ok = groups.notna().to_numpy()
-    g = groups[ok]
-    counts = g.value_counts()
-    if len(counts) < 2 or counts.min() < 2:
-        return {"test": "PERMANOVA", "skipped": f"needs 2+ groups of {group_by} with 2+ samples each "
-                f"(found {len(counts)} groups, smallest has {int(counts.min()) if len(counts) else 0})"}
-    idx = sub["index"][ok]
-    res = analysis.permanova(store.distance(dataset_id)[np.ix_(idx, idx)], g.to_numpy(), permutations=permutations)
-    res["group_by"] = group_by
+def _lru(cache: OrderedDict, key, compute, size: int):
+    with _stats_lock:
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+    value = compute()
+    with _stats_lock:
+        cache[key] = value
+        while len(cache) > size:
+            cache.popitem(last=False)
+    return value
+
+
+@lru_cache(maxsize=8)
+def _dataset_view(name: str, mtimes: tuple, hidden_columns: tuple = ()) -> stats.DatasetView:
+    """The dataset for the statistics, without the metadata columns in hidden_columns."""
+    index = feature_index(name)
+    if index is None:
+        raise HTTPException(422, f"{name} has no feature intensities matched to its metadata's samples.")
+    path = parquet_path(DATA_DIR / name, "metadata")
+    md = _metadata_frame(str(path), path.stat().st_mtime).drop_duplicates("filename")
+    md = md.drop(columns=[c for c in hidden_columns if c in md.columns])
+    md = md.set_index(md["filename"].to_numpy()).loc[index["samples"]]
+    md.index.name = None
+    return stats.DatasetView(name=name, md=md, samples=index["samples"], intensities=index["intensities"],
+                             features=index["features"], position=index["position"],
+                             annotations=parquet_path(DATA_DIR / name, "annotations"))
+
+
+def stats_view(name: str) -> stats.DatasetView:
+    """A dataset the public may see, as the statistics use it: without its hidden columns."""
+    public_dataset_dir(name)
+    return _dataset_view(name, _mtimes(name), tuple(visibility.hidden_columns(name)))
+
+
+@lru_cache(maxsize=8)
+def _formula_base(name: str, mtimes: tuple, include_msbuddy: bool) -> dict:
+    return stats.formula_features(_dataset_view(name, mtimes), include_msbuddy)
+
+
+def _column_or_422(view: stats.DatasetView, column: str) -> str:
+    if column not in stats.grouping_columns(view.md):
+        raise HTTPException(422, f"'{column}' is not a metadata column of {view.name}.")
+    return column
+
+
+ClassColumn = Literal[stats.CLASS_COLUMNS]
+
+
+class BoxplotParams(BaseModel):
+    dataset: str
+    metabolite: str                       # the feature table's `metabolite` (from /api/metabolites[/search])
+    group_by: str                         # metadata column: one box per value
+    groups: list[str] | None = None       # its values to keep ("" = no value); default: all
+    samples: list[str] | None = None      # sample filenames to keep; default: all
+
+
+class PcoaParams(BaseModel):
+    dataset: str
+    distance_metric: Literal[stats.METRICS] = "braycurtis"
+    attribute: str | None = None          # metadata column to filter by; default: the first one
+    categories: list[str] | None = None   # its values to keep; default: all (samples without a value are left out)
+    samples: list[str] | None = None      # sample filenames to keep; default: all
+    color_by: str | None = None           # groups for colour and PERMANOVA; default: attribute
+    x_axis: str = Field("PC1", pattern=r"^PC([1-9]|10)$")
+    y_axis: str = Field("PC2", pattern=r"^PC([1-9]|10)$")
+
+
+class FormulaParams(BaseModel):
+    dataset: str
+    show_msbuddy: bool = False            # include MSBuddy formulas (predicted from m/z alone)
+    color_by: ClassColumn = "superclass"
+    filter_by: ClassColumn = "superclass"
+    categories: list[str] | None = None   # filter_by values to keep; default: all
+    search: str = ""                      # in feature ID, formula, compound name or CANOPUS class
+
+
+def _run_boxplot(p: BoxplotParams) -> stats.Result:
+    view = stats_view(p.dataset)
+    return stats.boxplot(view, p.metabolite, _column_or_422(view, p.group_by), p.groups, p.samples)
+
+
+def _run_pcoa(p: PcoaParams) -> stats.Result:
+    view = stats_view(p.dataset)
+    attribute = _column_or_422(view, p.attribute) if p.attribute else (stats.grouping_columns(view.md) or [None])[0]
+    if attribute is None:
+        raise HTTPException(422, f"{p.dataset}'s metadata has no columns to group by.")
+    mtimes = _mtimes(p.dataset)
+
+    def distances(samples: tuple, metric: str):
+        cols = [view.md.index.get_loc(s) for s in samples]
+        return _lru(_distance_cache, (p.dataset, mtimes, metric, samples),
+                    lambda: stats.distance_matrix(view.intensities[:, cols], metric), 4)
+
+    return stats.pcoa_permanova(view, p.distance_metric, attribute, p.categories, p.samples,
+                                _column_or_422(view, p.color_by) if p.color_by else None,
+                                p.x_axis, p.y_axis, distances)
+
+
+def _run_formula(test: str):
+    def run(p: FormulaParams) -> stats.Result:
+        view = stats_view(p.dataset)
+        base = _formula_base(p.dataset, _mtimes(p.dataset), p.show_msbuddy)
+        return stats.formula_plot(test, view, base, p.show_msbuddy, p.color_by, p.filter_by, p.categories, p.search)
+    return run
+
+
+STATS_TESTS = {
+    "boxplot": (BoxplotParams, _run_boxplot, "Metabolite box plot: one feature's intensity per group, with Mann-Whitney U / Kruskal-Wallis"),
+    "pcoa": (PcoaParams, _run_pcoa, "PCoA of a sample distance matrix, with PERMANOVA"),
+    "vankrevelen": (FormulaParams, _run_formula("vankrevelen"), "Van Krevelen diagram (O/C vs H/C) of the 1,000 most intense features with a molecular formula"),
+    "nosc": (FormulaParams, _run_formula("nosc"), "Carbon oxidation state (NOSC) of the 1,000 most intense features with a molecular formula"),
+}
+
+
+def run_test(test: str, params: BaseModel) -> stats.Result:
+    _, run, _ = STATS_TESTS[test]
+    public_dataset_dir(params.dataset)  # before the cache: a result from before it was hidden isn't served
+    key = (test, params.model_dump_json(), _mtimes(params.dataset), tuple(visibility.hidden_columns(params.dataset)))
+    res = _lru(_result_cache, key, lambda: run(params), 32)
+    res.params = params.model_dump()
     return res
 
 
-def _pcoa(dataset_id: str, sf: Optional[SampleFilter], color_by: Optional[str], dims: int,
-          permutations: int, meta: dict) -> dict:
-    key = _key(sf)
-    sub = _pcoa_subset(dataset_id, key)
-    base = store.pcoa_base(dataset_id)
-    axes = [f"PC{i + 1}" for i in range(min(dims, sub["coords"].shape[1]))]
-    rows = pd.DataFrame(np.asarray(sub["coords"])[:, :len(axes)], columns=axes)
-    rows.insert(0, "sample", sub["samples"])
-    out = {
-        "dataset_id": dataset_id, "metric": base["metric"], "normalization": base["normalization"], **meta,
-        "n_samples": len(rows),
-        "axes": [{"axis": a, "proportion_explained": sub["proportion_explained"][i]} for i, a in enumerate(axes)],
-        "proportion_explained": sub["proportion_explained"],
-        "color_by": color_by, "permanova": None,
-    }
-    if color_by:
-        vals = store.sample_values(dataset_id, color_by, sub["samples"])
-        rows[color_by] = vals.to_numpy()
-        out["color_by_numeric"] = store.is_numeric(vals)
-        if out["color_by_numeric"]:
-            rows[color_by] = pd.to_numeric(rows[color_by], errors="coerce")
-            out["permanova"] = {"test": "PERMANOVA", "skipped": f"{color_by} is numeric; PERMANOVA compares groups"}
-        elif permutations:
-            out["permanova"] = _permanova_cached(dataset_id, key, color_by, permutations)
-    out["samples"] = store.records(rows)
+def _plain(v):
+    """NumPy numbers to Python ones; NaN and infinity to None."""
+    if isinstance(v, dict):
+        return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    if hasattr(v, "item"):
+        v = v.item()
+    if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+        return None
+    return v
+
+
+def _table_json(df: pd.DataFrame) -> dict:
+    rows = df.astype(object).where(df.notna(), None).values.tolist()
+    return {"columns": [str(c) for c in df.columns], "row_count": len(df), "rows": rows}
+
+
+def envelope(res: stats.Result) -> dict:
+    """The result as JSON: summary, tables, groups and warnings."""
+    out = {"test": res.test, "dataset": res.dataset, "params": res.params, "summary": res.summary,
+           "warnings": res.warnings, "groups": res.groups,
+           "tables": {n: _table_json(df) for n, df in res.tables.items()}}
+    return json.loads(json.dumps(_plain(out), default=str))
+
+
+def stats_output(test: str, params: BaseModel, with_report: bool) -> dict:
+    res = run_test(test, params)
+    out = envelope(res)
+    if with_report:
+        out["report"] = json.loads(json.dumps(_plain(report.build(res)), default=str))
     return out
 
 
-@app.get("/datasets/{dataset_id}/pcoa", tags=["plots"])
-def pcoa_endpoint(
-    dataset_id: str,
-    color_by: Optional[str] = Query(None, description="Metadata column to return with each sample (and test with PERMANOVA)"),
-    filter_by: Optional[str] = Query(None, description="Metadata column to subset samples by; the PCoA is recomputed on the subset"),
-    filter_value: Optional[list[str]] = Query(None, description="Values of `filter_by` to keep (repeat the parameter for several)"),
-    dims: int = Query(3, ge=2, le=10, description="Number of axes returned"),
-    permutations: int = Query(999, ge=0, le=9999, description="PERMANOVA permutations; 0 skips the test"),
-):
-    """PCoA of samples on Bray-Curtis dissimilarity (relative abundance, all features),
-    computed at import; recomputed on a subset when filtered. With a categorical
-    `color_by`, a PERMANOVA tests whether its groups differ."""
-    if bool(filter_by) != bool(filter_value):
-        raise HTTPException(422, "Give `filter_by` and `filter_value` together.")
-    fv = sorted(filter_value) if filter_value else []
-    sf = SampleFilter(where={filter_by: fv}) if filter_by else None
-    return _pcoa(dataset_id, sf, color_by, dims, permutations, {"filter_by": filter_by, "filter_value": fv or None})
+WITH_REPORT = Query(False, description="also return `report`: the dashboard's figures, "
+                                       "tables, summary and caveats (report.py)")
 
 
-class PcoaRequest(BaseModel):
-    samples: SampleFilter = Field(default_factory=SampleFilter, description="PCoA is recomputed on these samples")
-    color_by: Optional[str] = None
-    dims: int = Field(3, ge=2, le=10)
-    permutations: int = Field(999, ge=0, le=9999, description="PERMANOVA permutations; 0 skips the test")
+def _stats_route(test: str):
+    model, _, doc = STATS_TESTS[test]
+
+    def compute(params: model, with_report: bool = WITH_REPORT):  # type: ignore[valid-type]
+        return stats_output(test, params, with_report)
+
+    def start(params: model, with_report: bool = WITH_REPORT):  # type: ignore[valid-type]
+        return start_stats_job(test, params, with_report)
+
+    compute.__doc__ = (f"{doc}. The full result: summary, tables, groups, warnings; no sign-in needed. "
+                       "With `with_report=true`, also the figures, tables, summary and caveats the "
+                       "dashboard shows, all calculated here.")
+    start.__doc__ = (f"{doc}, as a job: returns its ID at once. Ask GET /api/stats/jobs/{{job}} for its "
+                     "progress and, when it is done, the same result as POST /api/stats/" + test + ".")
+    app.post(f"/api/stats/{test}", tags=["statistics"], name=f"stats_{test}")(compute)
+    app.post(f"/api/stats/{test}/jobs", tags=["statistics"], name=f"stats_{test}_job", status_code=202)(start)
 
 
-@app.post("/datasets/{dataset_id}/plots/pcoa", tags=["plots"])
-def plot_pcoa(dataset_id: str, body: PcoaRequest):
-    """PCoA (Bray-Curtis) of the selected samples, colored by a metadata column, with PERMANOVA."""
-    return _pcoa(dataset_id, body.samples, body.color_by, body.dims, body.permutations, {})
+# ---- Statistics jobs: an analysis running in its own thread, for the progress bar ----
+
+JOB_KEEP_SECONDS = 600       # a finished job's result is kept this long
+JOB_UNWATCHED_SECONDS = 60   # a running job nobody has asked about for this long is stopped
 
 
-# ---------------------------------------------------------------------------
-# Adding, editing and removing datasets (signed in)
-# ---------------------------------------------------------------------------
+class StatsJob:
+    def __init__(self, test: str):
+        self.test = test
+        self.progress = progress.Progress()
+        self.state = "running"   # running, done, failed or stopped
+        self.result = None
+        self.error = None        # {"status", "detail"}
+        self.finished = None
+        self.last_asked = time.monotonic()
 
-def _yaml_ids() -> set[str]:
+    def as_json(self, job_id: str) -> dict:
+        out = {"job": job_id, "test": self.test, "state": self.state, "progress": self.progress.snapshot()}
+        if self.state == "done":
+            out["progress"].update(fraction=1.0, seconds_left=0)
+            out["result"] = self.result
+        if self.error:
+            out["error"] = self.error
+        return out
+
+
+_jobs: dict[str, StatsJob] = {}
+_jobs_lock = threading.Lock()
+
+
+def _run_job(job: StatsJob, test: str, params: BaseModel, with_report: bool):
+    progress.use(job.progress)
     try:
-        entries = yaml.safe_load(DATASETS_YAML.read_text()) or []
-        return {str(e.get("dataset_id", "")).strip() for e in entries if isinstance(e, dict)}
-    except (OSError, yaml.YAMLError):
-        return set()
+        job.result = stats_output(test, params, with_report)
+        job.state = "done"
+    except progress.Stopped:
+        job.state = "stopped"
+    except HTTPException as e:
+        job.error = {"status": e.status_code, "detail": e.detail}
+        job.state = "failed"
+    except Exception as e:
+        traceback.print_exc()
+        job.error = {"status": 500, "detail": f"The calculation failed: {e}"}
+        job.state = "failed"
+    finally:
+        job.finished = time.monotonic()
+        progress.use(None)
 
 
-def _existing_info(dataset_id: str) -> Optional[dict]:
-    p = DATA_DIR / dataset_id / "info.json"
-    return json.loads(p.read_text()) if p.exists() else None
+def _tidy_jobs():
+    now = time.monotonic()
+    with _jobs_lock:
+        for job_id, job in list(_jobs.items()):
+            if job.finished and now - job.finished > JOB_KEEP_SECONDS:
+                del _jobs[job_id]
+            elif not job.finished and now - job.last_asked > JOB_UNWATCHED_SECONDS:
+                job.progress.stop_requested = True   # the page was closed
 
 
-def _check_can_write(dataset_id: str, user: User, replace: bool) -> None:
-    """May this user create (or, with replace, overwrite) this dataset ID?"""
-    if not DATASET_ID_RE.fullmatch(dataset_id):
-        raise HTTPException(422, "dataset_id: 1-64 letters, digits, _ or -")
-    if dataset_id in _yaml_ids():
-        raise HTTPException(409, f"'{dataset_id}' is managed in datasets.yaml on the server; choose another dataset_id.")
-    existing = _existing_info(dataset_id)
-    if existing and not replace:
-        raise HTTPException(409, f"Dataset '{dataset_id}' already exists. Send replace=true to overwrite it.")
-    if existing and not user.is_admin and existing.get("uploaded_by") != user.username:
-        raise HTTPException(403, f"Only admins or {existing.get('uploaded_by') or 'its uploader'} can replace '{dataset_id}'.")
-    if jobs.busy(dataset_id):
-        raise HTTPException(409, f"An import of '{dataset_id}' is already queued or running.")
+def start_stats_job(test: str, params: BaseModel, with_report: bool) -> dict:
+    public_dataset_dir(params.dataset)   # an unknown dataset fails here, not in the job
+    _tidy_jobs()
+    job_id, job = secrets.token_urlsafe(12), StatsJob(test)
+    with _jobs_lock:
+        _jobs[job_id] = job
+    threading.Thread(target=_run_job, args=(job, test, params, with_report), daemon=True).start()
+    return job.as_json(job_id)
 
 
-def _submit(kind: str, dataset_id: str, params: dict, user: User, job_id: Optional[str] = None) -> dict:
-    try:
-        return jobs.submit(kind, dataset_id, params, user.username, job_id)
-    except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from None
-
-
-class ImportRequest(BaseModel):
-    dataset_id: str = Field(..., description="Name used in the API URLs (letters, digits, _ and -)")
-    task_id: str = Field(..., description="GNPS2 task ID")
-    workflow: Literal["fbmn", "eb"] = Field(..., description="fbmn (Feature-Based Molecular Networking) or eb (Everything Bagel)")
-    description: Optional[str] = None
-    replace: bool = Field(False, description="Overwrite an existing dataset with this ID")
-
-
-@app.post("/datasets/import", tags=["upload"], status_code=202)
-def import_gnps2_task(body: ImportRequest, user: User = Depends(require_uploader)):
-    """Import a GNPS2 task in the background. Returns a job; poll GET /jobs/{job_id}.
-    Large Everything Bagel tasks take a few minutes."""
-    _check_can_write(body.dataset_id, user, body.replace)
-    if not re.fullmatch(r"[A-Za-z0-9]{8,64}", body.task_id.strip()):
-        raise HTTPException(422, "task_id doesn't look like a GNPS2 task ID.")
-    extra = {"uploaded_by": user.username, **({"description": body.description} if body.description else {})}
-    return _submit("gnps2_task", body.dataset_id,
-                   {"task_id": body.task_id.strip(), "workflow": body.workflow, "extra": extra}, user)
-
-
-_TABLE_SUFFIXES = (".csv", ".tsv", ".txt", ".csv.gz", ".tsv.gz", ".txt.gz")
-
-
-def _save_upload(f: UploadFile, folder, name: str) -> str:
-    fname = (f.filename or "").lower()
-    suffix = next((s for s in sorted(_TABLE_SUFFIXES, key=len, reverse=True) if fname.endswith(s)), None)
-    if suffix is None:
-        raise HTTPException(422, f"{name}: expected a .csv, .tsv or .txt file (optionally .gz), got '{f.filename}'.")
-    dest = folder / f"{name}{suffix}"
-    limit, written = MAX_UPLOAD_MB * 1024 * 1024, 0
-    with open(dest, "wb") as out:
-        while chunk := f.file.read(1024 * 1024):
-            written += len(chunk)
-            if written > limit:
-                raise HTTPException(413, f"{name} is larger than {MAX_UPLOAD_MB} MB.")
-            out.write(chunk)
-    if written == 0:
-        raise HTTPException(422, f"{name} is empty.")
-    return str(dest)
-
-
-@app.post("/datasets/upload", tags=["upload"], status_code=202)
-def upload_files(
-    dataset_id: str = Form(..., description="Name used in the API URLs (letters, digits, _ and -)"),
-    feature_table: UploadFile = File(..., description="MZmine / FBMN quantification table: 'row ID', 'row m/z', "
-                                                       "'row retention time' and '<sample> Peak area' columns"),
-    metadata: Optional[UploadFile] = File(None, description="Sample metadata with a 'filename' column matching the sample names"),
-    annotations: Optional[UploadFile] = File(None, description="GNPS library matches ('#Scan#', 'Compound_Name', ... "
-                                                               "as in FBMN, or Everything Bagel's columns)"),
-    description: Optional[str] = Form(None),
-    replace: bool = Form(False, description="Overwrite an existing dataset with this ID"),
-    user: User = Depends(require_uploader),
-):
-    """Import a dataset from uploaded tables (CSV if the name ends in .csv, else tab-separated;
-    .gz accepted). Runs in the background; poll GET /jobs/{job_id}."""
-    _check_can_write(dataset_id, user, replace)
-    job_id, folder = jobs.new_upload_dir()
-    try:
-        files = {"feature_table": _save_upload(feature_table, folder, "feature_table")}
-        if metadata is not None and metadata.filename:
-            files["metadata"] = _save_upload(metadata, folder, "metadata")
-        if annotations is not None and annotations.filename:
-            files["annotations"] = _save_upload(annotations, folder, "annotations")
-    except BaseException:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-    extra = {"uploaded_by": user.username, **({"description": description} if description else {})}
-    try:
-        return _submit("upload", dataset_id, {"files": files, "upload_dir": str(folder), "extra": extra}, user, job_id)
-    except HTTPException:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-
-
-def _check_can_change(dataset_id: str, user: User) -> dict:
-    existing = _existing_info(dataset_id) if DATASET_ID_RE.fullmatch(dataset_id) else None
-    if existing is None:
-        raise HTTPException(404, f"Dataset '{dataset_id}' not found.")
-    if dataset_id in _yaml_ids():
-        raise HTTPException(409, f"'{dataset_id}' is managed in datasets.yaml on the server; change it there.")
-    if not user.is_admin and existing.get("uploaded_by") != user.username:
-        raise HTTPException(403, f"Only admins or {existing.get('uploaded_by') or 'its uploader'} can change '{dataset_id}'.")
-    if jobs.busy(dataset_id):
-        raise HTTPException(409, f"An import of '{dataset_id}' is queued or running.")
-    return existing
-
-
-class DatasetPatch(BaseModel):
-    description: Optional[str] = None
-
-
-@app.patch("/datasets/{dataset_id}", tags=["upload"])
-def edit_dataset(dataset_id: str, body: DatasetPatch, user: User = Depends(require_uploader)):
-    """Change a dataset's description (uploader of the dataset, or an admin)."""
-    info = _check_can_change(dataset_id, user)
-    if body.description is not None:
-        info["description"] = body.description
-    info["edited_by"], info["edited_at"] = user.username, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    p = DATA_DIR / dataset_id / "info.json"
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(info, indent=2))
-    tmp.replace(p)
-    return info
-
-
-@app.delete("/datasets/{dataset_id}", tags=["upload"])
-def delete_dataset(dataset_id: str, user: User = Depends(require_uploader)):
-    """Delete a dataset (uploader of the dataset, or an admin). Can't be undone."""
-    _check_can_change(dataset_id, user)
-    gone = DATA_DIR / f".deleted-{dataset_id}-{int(time.time())}"
-    (DATA_DIR / dataset_id).rename(gone)
-    shutil.rmtree(gone, ignore_errors=True)
-    return {"deleted": dataset_id}
-
-
-@app.get("/jobs", tags=["upload"])
-def list_jobs(user: User = Depends(require_uploader)):
-    """Recent imports (admins see everyone's; uploaders see their own). Forgotten on restart."""
-    return [j for j in jobs.all_jobs() if user.is_admin or j["submitted_by"] == user.username]
-
-
-@app.get("/jobs/{job_id}", tags=["upload"])
-def get_job(job_id: str, user: User = Depends(require_uploader)):
-    """Status of an import: queued, running (with the current step), done (with the dataset
-    summary) or failed (with the error)."""
-    job = jobs.get(job_id)
-    if job is None or (not user.is_admin and job["submitted_by"] != user.username):
-        raise HTTPException(404, "No such job (job records are forgotten when the server restarts).")
+def _job_or_404(job_id: str) -> StatsJob:
+    _tidy_jobs()
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "No such job (finished jobs are kept for 10 minutes).")
+    job.last_asked = time.monotonic()
     return job
+
+
+@app.get("/api/stats/jobs/{job_id}", tags=["statistics"])
+def stats_job(job_id: str):
+    """A statistics job: `state` (running, done, failed, stopped), `progress` (the current
+    `step`, the `fraction` done, the `seconds_left` expected and the seconds `elapsed`),
+    and when done, `result`; when failed, `error` ({status, detail})."""
+    return JSONResponse(_job_or_404(job_id).as_json(job_id))
+
+
+@app.delete("/api/stats/jobs/{job_id}", tags=["statistics"], status_code=204)
+def stop_stats_job(job_id: str):
+    """Stop a running statistics job (at its next progress update)."""
+    _job_or_404(job_id).progress.stop_requested = True
+    return Response(status_code=204)
+
+
+for _test in STATS_TESTS:
+    _stats_route(_test)
+
+
+@app.get("/api/stats/options", tags=["statistics"])
+def stats_options(dataset: str, show_msbuddy: bool = False):
+    """What the dashboard's forms offer for one dataset: its samples; each metadata column with
+    at most 200 distinct values, as its `values` and each sample's value (`codes`, an index into
+    `values`); the distance metrics; and the compound classes of the Van Krevelen / NOSC features."""
+    view = stats_view(dataset)
+    columns = {}
+    for c in stats.grouping_columns(view.md):
+        codes, values = pd.factorize(view.md[c])
+        if len(values) <= 200:
+            order = sorted(range(len(values)), key=lambda i: _natural_key(values[i]))
+            remap = np.empty(len(values), dtype=np.int64)
+            remap[order] = np.arange(len(values))
+            columns[c] = {"values": [values[i] for i in order], "codes": remap[codes].tolist()}
+    base = _formula_base(dataset, _mtimes(dataset), show_msbuddy)
+    rows = base["rows"]
+    classes = {c: (rows[c].value_counts().to_dict() if len(rows) else {}) for c in stats.CLASS_COLUMNS}
+    return {"dataset": dataset, "samples": view.samples, "columns": columns,
+            "distance_metrics": list(stats.METRICS),
+            "class_columns": {c: [{"value": v, "count": int(n)} for v, n in sorted(cnt.items(), key=lambda x: (-x[1], x[0]))]
+                              for c, cnt in classes.items()},
+            "formula_features": {"total_features": base["total_features"], "annotated_features": base["annotated_features"],
+                                 "top_features": len(rows)}}
+
+
+class NewDataset(BaseModel):
+    task_id: str
+    dataset_name: str
+
+
+class DatasetEdit(BaseModel):
+    dataset_name: str | None = None
+    task_id: str | None = None
+    hidden: bool | None = None                # hide the whole dataset from the public
+    hidden_columns: list[str] | None = None   # metadata columns to hide from the public (not filename)
+
+
+def _valid(check, value: str) -> str:
+    try:
+        check(value)
+    except ImportFailed as e:
+        raise HTTPException(422, str(e)) from e
+    return value
+
+
+@app.post("/api/datasets", status_code=202, dependencies=[Depends(require_admin)])
+def add_dataset(new: NewDataset):
+    """Add a dataset from a GNPS2 FBMN or Everything Bagel task. The workflow is read from
+    the task. The import runs in the background: watch its status in GET /api/datasets."""
+    name = _valid(check_name, new.dataset_name.strip())
+    task_id = _valid(check_task_id, new.task_id.strip())
+    with jobs_lock:
+        if (DATA_DIR / name).exists() or jobs.get(name, {}).get("status") == "importing":
+            raise HTTPException(409, f"A dataset named '{name}' already exists.")
+        start_import(name, task_id)
+    return {"dataset_name": name, "task_id": task_id, "status": "importing"}
+
+
+@app.post("/api/datasets/upload", status_code=202, dependencies=[Depends(require_admin)])
+def upload_dataset(
+    dataset_name: str = Form(...),
+    features: UploadFile = File(..., description="feature table"),
+    metadata: UploadFile = File(..., description="sample metadata, with filename, latitude and longitude columns"),
+    annotations: UploadFile | None = File(None, description="library matches (optional)"),
+):
+    """Add a dataset from its tables as files: csv, tsv, txt (tab-separated), xlsx or parquet.
+    The feature table needs a `metabolite` column or GNPS's `row ID`, `row m/z` and
+    `row retention time` columns, with one column per sample; the metadata needs `filename`
+    and latitude and longitude columns. The files are converted in the background: watch
+    the status in GET /api/datasets."""
+    name = _valid(check_name, dataset_name.strip())
+    files = {"features": features, "metadata": metadata}
+    if annotations is not None and annotations.filename:
+        files["annotations"] = annotations
+    for f in files.values():
+        _valid(check_file_type, f.filename)
+    types = {table: check_file_type(f.filename) for table, f in files.items()}
+    with jobs_lock:
+        if (DATA_DIR / name).exists() or jobs.get(name, {}).get("status") == "importing":
+            raise HTTPException(409, f"A dataset named '{name}' already exists.")
+        jobs[name] = {"task_id": None, "status": "importing", "step": "Receiving files"}
+    folder = upload_folder(name)
+    try:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        for table, f in files.items():
+            with open(folder / f"{table}{types[table]}", "wb") as out:
+                shutil.copyfileobj(f.file, out, 1 << 20)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        with jobs_lock:
+            jobs.pop(name, None)
+        raise
+    with jobs_lock:
+        start_import(name, None)
+    return {"dataset_name": name, "task_id": None, "status": "importing"}
+
+
+@app.patch("/api/datasets/{name}", dependencies=[Depends(require_admin)])
+def edit_dataset(name: str, edit: DatasetEdit):
+    """Rename a dataset (`dataset_name`), re-import it from another GNPS2 task (`task_id`,
+    in the background; the current tables stay until the new ones are ready), hide it from
+    the public or show it again (`hidden`), and/or choose which metadata columns the public
+    doesn't see (`hidden_columns`, the full list; `filename` is always shown). Hidden
+    datasets and columns stay hidden after a re-import."""
+    folder = dataset_dir(name)
+    if edit.hidden_columns is not None:
+        metadata = parquet_path(folder, "metadata")
+        known = set(_parquet_info(str(metadata), metadata.stat().st_mtime)[1]) if metadata.exists() else set()
+        unknown = [c for c in edit.hidden_columns if c not in known]
+        if unknown:
+            raise HTTPException(422, f"{name} has no metadata column {', '.join(map(repr, unknown))}.")
+        if set(edit.hidden_columns) & visibility.ALWAYS_SHOWN:
+            raise HTTPException(422, "The sample name (filename) is always shown.")
+    new_name = _valid(check_name, (edit.dataset_name or name).strip())
+    task_id = _valid(check_task_id, edit.task_id.strip()) if edit.task_id else None
+    with jobs_lock:
+        if jobs.get(name, {}).get("status") == "importing":
+            raise HTTPException(409, f"'{name}' is being imported; wait until that finishes.")
+        if new_name != name:
+            if (DATA_DIR / new_name).exists() or new_name in jobs:
+                raise HTTPException(409, f"A dataset named '{new_name}' already exists.")
+            rename_dataset(name, new_name)
+            jobs.pop(name, None)  # a failed re-import's message belongs to the old name
+            clear_caches()
+        if edit.hidden is not None or edit.hidden_columns is not None:
+            visibility.save(new_name, edit.hidden, edit.hidden_columns)
+        info = json.loads((DATA_DIR / new_name / "info.json").read_text())
+        if task_id and task_id != info.get("task_id"):
+            start_import(new_name, task_id)
+            return {"dataset_name": new_name, "status": "importing"}
+    return {"dataset_name": new_name, "status": "ready"}
+
+
+@app.delete("/api/datasets/{name}", status_code=204, dependencies=[Depends(require_admin)])
+def remove_dataset(name: str):
+    """Delete a dataset and its tables, or clear a failed import."""
+    with jobs_lock:
+        job = jobs.get(name)
+        if job and job["status"] == "importing":
+            raise HTTPException(409, f"'{name}' is being imported; wait until that finishes.")
+        exists = re.fullmatch(r"[A-Za-z0-9_-]+", name) and (DATA_DIR / name / "info.json").exists()
+        if not exists and not job:
+            raise HTTPException(404, f"Dataset '{name}' not found.")
+        jobs.pop(name, None)
+        if exists:
+            delete_dataset(name)
+    clear_caches()
+    return Response(status_code=204)
+
+
+@app.delete("/api/imports/failed", status_code=204, dependencies=[Depends(require_admin)])
+def clear_failed_imports():
+    """Clear every failed import: a dataset whose first import failed leaves the list,
+    and a dataset whose new import failed is listed as ready again."""
+    with jobs_lock:
+        for name in [name for name, job in jobs.items() if job["status"] == "failed"]:
+            jobs.pop(name)
+    return Response(status_code=204)
+
+
+threading.Thread(target=warm_feature_indexes, daemon=True).start()
