@@ -12,4 +12,7 @@ services:
       - ./datasets.yaml:/app/datasets.yaml:ro
     environment:
       - PYTHONUNBUFFERED=1
+      # GNPS2 usernames of the owners (admins that can't be removed through the API),
+      # comma-separated. Override in a .env file next to this one: OCEAN_ADMINS=a,b
+      - OCEAN_ADMINS=${OCEAN_ADMINS:-rithi1203}
     restart: unless-stopped
