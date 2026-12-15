@@ -739,10 +739,15 @@ def query_samples(q: SampleQuery):
 class MetaboliteSearch(BaseModel):
     samples: SampleQuery = Field(default_factory=SampleQuery)  # as POST /api/samples/search; default: every sample
     row_id: str = ""                    # substring of the row ID; empty = any
-    mz: float | None = Field(None, gt=0)  # m/z within mz_tolerance of this
+    # m/z: a number matches within mz_tolerance of it. Typed text also matches every m/z
+    # that starts with it: "301" matches 301.0000 to 301.9999, "301.1" 301.1000 to 301.1999.
+    mz: float | str | None = None
     mz_tolerance: float = Field(10, gt=0)
     mz_unit: Literal["ppm", "da"] = "ppm"
-    rt_min: float | None = None         # retention time window (minutes, as the feature table)
+    # retention time (minutes, as the feature table): "5" matches 5.00 to 5.99, "5.2" 5.20 to
+    # 5.29, and "5-6" is a range
+    rt: str = ""
+    rt_min: float | None = None         # retention time window
     rt_max: float | None = None
     annotation: str = ""                # substring of the annotation name, case-insensitive
     annotated_only: bool = False
@@ -794,16 +799,47 @@ def list_metabolites(
     return {"total": total, "offset": offset, "datasets_without_features": without, "metabolites": out}
 
 
+NUMBER_RE = re.compile(r"\d+(\.\d*)?|\.\d+")
+
+
+def _number(text: str, field: str) -> float:
+    if not NUMBER_RE.fullmatch(text):
+        raise HTTPException(422, f"Type a number for {field}, like 301 or 301.14.")
+    return float(text)
+
+
+def _starts_with(values: pd.Series, text: str, field: str) -> np.ndarray:
+    """The values that start with the typed number: "5" matches 5 to 5.999..., "5.2" 5.2 to 5.2999..."""
+    low = _number(text, field)
+    decimals = len(text.split(".")[1]) if "." in text else 0
+    high = low + 10 ** -decimals
+    tiny = 1e-9  # so a stored 5.19999999 still counts as 5.2
+    return ((values >= low - tiny) & (values < high - tiny)).to_numpy()
+
+
+def _rt_matches(values: pd.Series, text: str) -> np.ndarray:
+    """A typed retention time: "5", "5.2", or a range "5-6"."""
+    parts = [part.strip() for part in re.split(r"[-–]", text)]
+    if len(parts) == 2:
+        low, high = _number(parts[0], "RT"), _number(parts[1], "RT")
+        return ((values >= low) & (values <= high)).to_numpy()
+    return _starts_with(values, text, "RT")
+
+
 @app.post("/api/metabolites/search")
 def search_metabolites(q: MetaboliteSearch):
     """Features (metabolites) detected in the samples `samples` (a POST /api/samples/search
     body; only its dataset, search and filter fields count) keeps, matching
-    `row_id` (substring), `mz` (within `mz_tolerance` ppm or Da, as `mz_unit`), `rt_min`/`rt_max`
+    `row_id` (substring), `mz` (within `mz_tolerance` ppm or Da, as `mz_unit`; as text, also
+    every m/z that starts with it), `rt` (text: "5", "5.2" or "5-6"), `rt_min`/`rt_max`
     (retention time window) and `annotation` (substring, case-insensitive); unset = any.
     Most widely detected first: `detected` of the `measured` filtered samples, with the
     highest intensity among them. Searches every dataset's features (of the datasets
     chosen); page through them all with `offset` and `limit`. Pass one's `dataset` and
     `metabolite` to /api/samples/search as `metabolite` for every sample's intensity."""
+    mz_text = q.mz.strip() if isinstance(q.mz, str) else ""
+    mz = _number(mz_text, "m/z") if mz_text else q.mz if isinstance(q.mz, float) else None
+    rt_text = q.rt.strip()
     r = _filter_samples(q.samples.model_copy(update={"metabolite": None, "points": False, "sort": None}))
     chosen = r["frame"]
     matches, measured, without, allowed_by_dataset = [], {}, [], {}
@@ -823,9 +859,12 @@ def search_metabolites(q: MetaboliteSearch):
         feats = index["features"]
         if q.row_id.strip():
             mask &= index["search"]["row_id"].str.contains(q.row_id.strip().lower(), regex=False).to_numpy()
-        if q.mz is not None:
-            tol = q.mz * q.mz_tolerance / 1e6 if q.mz_unit == "ppm" else q.mz_tolerance
-            mask &= ((feats["mz"] - q.mz).abs() <= tol).to_numpy()   # NaN m/z: never
+        if mz is not None:
+            tol = mz * q.mz_tolerance / 1e6 if q.mz_unit == "ppm" else q.mz_tolerance
+            close = ((feats["mz"] - mz).abs() <= tol).to_numpy()   # NaN m/z: never
+            mask &= close | _starts_with(feats["mz"], mz_text, "m/z") if mz_text else close
+        if rt_text:
+            mask &= _rt_matches(feats["rt"], rt_text)
         if q.rt_min is not None:
             mask &= (feats["rt"] >= q.rt_min).to_numpy()
         if q.rt_max is not None:
