@@ -389,16 +389,6 @@ def check_task_id(task_id: str) -> None:
         raise ImportFailed("A GNPS task ID only has letters and digits.")
 
 
-def _visibility(folder: Path) -> dict:
-    """What admins chose to hide of a dataset being imported again (`hidden`,
-    `hidden_columns`), so a new import keeps it; nothing for a new dataset."""
-    try:
-        old = json.loads((folder / "info.json").read_text())
-    except (OSError, ValueError):
-        return {}
-    return {key: old[key] for key in ("hidden", "hidden_columns") if key in old}
-
-
 def _save_dataset(staging: Path, name: str, info: dict) -> None:
     """Add the metabolite column, check the coordinates, write info.json and move the
     staging folder to data/<name>/, replacing that dataset if it exists."""
@@ -408,8 +398,7 @@ def _save_dataset(staging: Path, name: str, info: dict) -> None:
     lat_col, lon_col = check_coordinates(pd.read_parquet(md_path) if md_path.exists() else None)
 
     folder, old = DATA_DIR / name, DATA_DIR / f".old-{name}"
-    info = {"dataset_name": name, **info, "lat_col": lat_col, "lon_col": lon_col,
-            **_visibility(folder)}
+    info = {"dataset_name": name, **info, "lat_col": lat_col, "lon_col": lon_col}
     (staging / "info.json").write_text(json.dumps(info) + "\n")
 
     if folder.exists():

@@ -15,8 +15,7 @@ annotation tables as Parquet (see tables.py).
     POST   /api/datasets/upload                   add a dataset from uploaded files (multipart: dataset_name,
                                                   features, metadata, optional annotations; csv, tsv,
                                                   txt, xlsx or parquet); converts in the background
-    PATCH  /api/datasets/{name}                   rename it, re-import it from another task ID, hide it
-                                                  (`hidden`) and/or hide metadata columns (`hidden_columns`)
+    PATCH  /api/datasets/{name}                   rename it, or re-import it from another task ID
     DELETE /api/datasets/{name}                   delete it
     DELETE /api/imports/failed                    clear every failed import's message
     GET    /api/samples                           every sample (metadata row) of the saved datasets
@@ -38,27 +37,15 @@ Statistics dashboard (stats.py; the old portal's four analyses):
     GET    /api/stats/jobs/{job}                  a job's step, share done, seconds left; when done, its result
     DELETE /api/stats/jobs/{job}                  stop a job
 
-Adding, editing and deleting datasets needs a GNPS2 sign-in (auth.py): POST /api/auth/login
-with the GNPS2 username and password of an admin, then send `Authorization: Bearer <token>`.
-Scripts may instead send X-Admin-Token if ADMIN_TOKEN is set. Reading is always open.
+There is no sign-in: every route is open, and every dataset and column is shown.
 
-Admins can hide a dataset, or some of its metadata columns, from the public (visibility.py,
-kept in its info.json). New datasets are shown with every column. Hidden datasets and
-columns are left out of every public route; signed-in admins still see hidden datasets in
-GET /api/datasets[/{name}], with their settings.
-
-Owners and admins (admins.py). Owners are set in OCEAN_OWNERS (default rithi1203,daniel);
-admins are kept in data/.admins.json. Owners and admins add, edit and delete datasets.
-    GET    /api/admins                            every admin (owners included) and the owners
-    POST   /api/admins                            add an admin: {"username"} (owners only)
-    DELETE /api/admins/{username}                 remove an admin (owners only)
-These need a GNPS2 sign-in (not X-Admin-Token).
+index.html (served at /) is a page that calls every route: it lists, adds, uploads, edits
+and deletes datasets, and shows the samples, metabolites and statistics.
 
 Run:   uvicorn app:app --reload --port 8001
 Docs:  http://localhost:8001/docs
 """
 import json
-import os
 import re
 import secrets
 import shutil
@@ -77,23 +64,20 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 from scipy import sparse
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-import auth
 import progress
 import report
 import stats
-import visibility
 from importer import (ImportFailed, check_file_type, check_name, check_task_id, delete_dataset,
                       remove_leftovers, rename_dataset, upload_folder)
 from tables import DATA_DIR, TABLES, compound_names, parquet_path
 
 APP_DIR = Path(__file__).parent
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN") or None
 Table = Literal["features", "metadata", "annotations"]
 
 DATA_DIR.mkdir(exist_ok=True)
@@ -102,8 +86,6 @@ remove_leftovers()
 app = FastAPI(title="Ocean Metabolome API")
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-app.include_router(auth.router)
-app.include_router(auth.admins_router)
 
 
 def dataset_dir(name: str) -> Path:
@@ -111,25 +93,6 @@ def dataset_dir(name: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or not (folder / "info.json").exists():
         raise HTTPException(404, f"Dataset '{name}' not found.")
     return folder
-
-
-def public_dataset_dir(name: str) -> Path:
-    """A dataset the public may see: 404 for one an admin has hidden."""
-    folder = dataset_dir(name)
-    if visibility.is_hidden(name):
-        raise HTTPException(404, f"Dataset '{name}' not found.")
-    return folder
-
-
-def require_admin(user: str | None = Depends(auth.signed_in_admin),
-                  x_admin_token: str | None = Header(None)) -> str:
-    """A GNPS2-signed-in admin (Authorization: Bearer), or a script with ADMIN_TOKEN."""
-    if user:
-        return user
-    if ADMIN_TOKEN and x_admin_token and secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
-        return "admin-token"
-    raise HTTPException(401, "Adding, editing and deleting datasets needs a GNPS2 sign-in "
-                             "(POST /api/auth/login).", headers={"WWW-Authenticate": "Bearer"})
 
 
 # ---- Reading tables ------------------------------------------------------------
@@ -158,7 +121,7 @@ def clear_caches():
     _parquet_info.cache_clear()
     _read_chunk.cache_clear()
     _metadata_frame.cache_clear()
-    _feature_index.cache_clear()
+    _forget_removed_indexes()  # the others are rebuilt only if their tables changed
     _coordinates.cache_clear()
     _dataset_view.cache_clear()
     _formula_base.cache_clear()
@@ -225,19 +188,18 @@ def _status(job: dict | None) -> dict:
 # ---- Routes --------------------------------------------------------------------
 
 @app.get("/", include_in_schema=False)
-def hello():
-    """What this API is and where its docs are."""
-    return {"message": "Ocean Metabolome API: marine metabolomics data from GNPS2.",
-            "docs": "/docs", "openapi": "/openapi.json"}
+def index():
+    """index.html: a page that calls every route of this API."""
+    return FileResponse(APP_DIR / "index.html")
 
 
 @app.get("/api/datasets")
-def list_datasets(admin: bool = Depends(auth.viewer_is_admin)):
+def list_datasets():
     """Each dataset's name, workflow (FBMN or EB), GNPS task ID and `source` (GNPS2, or
     GNPS1 for an older FBMN task), the tables it has, and its
     import status: `ready`, `importing` (with the current `step`) or `failed` (with the
     `error`). `available` is false for a dataset still being imported for the first time,
-    or whose first import failed. `hidden` datasets are listed only for a signed-in admin."""
+    or whose first import failed."""
     with jobs_lock:
         pending = {name: dict(job) for name, job in jobs.items()}
     datasets = []
@@ -249,28 +211,24 @@ def list_datasets(admin: bool = Depends(auth.viewer_is_admin)):
             d = json.loads(info.read_text())
         except (OSError, json.JSONDecodeError):
             continue  # being replaced right now
-        hidden = bool(d.get("hidden", False))
         job = pending.pop(folder.name, None)
-        if hidden and not admin:
-            continue
         datasets.append({"dataset_name": folder.name, "workflow": d.get("workflow"),
                          "task_id": d.get("task_id"), "source": d.get("source", "GNPS2"),
                          "tables": [t for t in TABLES if parquet_path(folder, t).exists()],
-                         "available": True, "hidden": hidden, **_status(job)})
+                         "available": True, **_status(job)})
     for name, job in pending.items():
         datasets.append({"dataset_name": name, "workflow": None, "task_id": job["task_id"], "source": None,
-                         "tables": [], "available": False, "hidden": False, **_status(job)})
+                         "tables": [], "available": False, **_status(job)})
     datasets.sort(key=lambda d: d["dataset_name"].lower())
     return {"datasets": datasets}
 
 
 @app.get("/api/datasets/{name}")
-def get_dataset(name: str, admin: bool = Depends(auth.viewer_is_admin)):
+def get_dataset(name: str):
     """One dataset: name, workflow, task ID, its metadata's latitude and longitude
-    columns (`lat_col`, `lon_col`), and the size of each of its tables. For a signed-in
-    admin also what is hidden (`hidden`, `hidden_columns`) and every metadata column
-    (`metadata_columns`); for the public, a hidden dataset is not found."""
-    folder = dataset_dir(name) if admin else public_dataset_dir(name)
+    columns (`lat_col`, `lon_col`), its metadata columns (`metadata_columns`), and the
+    size of each of its tables."""
+    folder = dataset_dir(name)
     info = json.loads((folder / "info.json").read_text())
     tables = {}
     for table in TABLES:
@@ -282,12 +240,9 @@ def get_dataset(name: str, admin: bool = Depends(auth.viewer_is_admin)):
     out = {"dataset_name": name, "workflow": info.get("workflow"), "task_id": info.get("task_id"),
            "source": info.get("source", "GNPS2"),
            "lat_col": info.get("lat_col"), "lon_col": info.get("lon_col"), "tables": tables}
-    if admin:
-        metadata = parquet_path(folder, "metadata")
-        out["hidden"] = bool(info.get("hidden", False))
-        out["hidden_columns"] = visibility.hidden_columns(name)
-        out["metadata_columns"] = (_parquet_info(str(metadata), metadata.stat().st_mtime)[1]
-                                   if metadata.exists() else [])
+    metadata = parquet_path(folder, "metadata")
+    out["metadata_columns"] = (_parquet_info(str(metadata), metadata.stat().st_mtime)[1]
+                               if metadata.exists() else [])
     return out
 
 
@@ -299,19 +254,12 @@ def get_table(
     limit: int = Query(50, ge=1, le=1000, description="Number of rows"),
     col_offset: int = Query(0, ge=0, description="First column (the feature table has one column per sample)"),
     col_limit: int = Query(50, ge=1, le=5000, description="Number of columns"),
-    admin: bool = Depends(auth.viewer_is_admin),
 ):
     """A page of one table: features (feature quantification), metadata or annotations.
-    `rows` are lists in `columns` order; missing values are null. The public doesn't see
-    hidden datasets or hidden metadata columns."""
-    if not admin:
-        public_dataset_dir(name)
+    `rows` are lists in `columns` order; missing values are null."""
     path = table_file(name, table)
     mtime = path.stat().st_mtime
     total_rows, columns, starts = _parquet_info(str(path), mtime)
-    if table == "metadata" and not admin:
-        hidden = set(visibility.hidden_columns(name))
-        columns = [c for c in columns if c not in hidden]
     wanted = tuple(columns[col_offset: col_offset + col_limit])
     end = min(offset + limit, total_rows)
     if wanted and offset < end:
@@ -353,20 +301,18 @@ def _metadata_frame(path: str, mtime: float) -> pd.DataFrame:
 
 
 def _sample_datasets() -> dict[str, pd.DataFrame]:
-    """Every dataset with a metadata table the public may see: name -> its metadata as text,
-    without the columns an admin has hidden."""
+    """Every dataset with a metadata table: name -> its metadata as text."""
     frames = {}
     for info in sorted(DATA_DIR.glob("*/info.json"), key=lambda p: p.parent.name.lower()):
         name = info.parent.name
         path = parquet_path(info.parent, "metadata")
-        if name.startswith(".") or not path.exists() or visibility.is_hidden(name):
+        if name.startswith(".") or not path.exists():
             continue
         try:
             md = _metadata_frame(str(path), path.stat().st_mtime)
         except (OSError, ValueError):
             continue  # being replaced right now
-        hidden = [c for c in visibility.hidden_columns(name) if c in md.columns]
-        frames[name] = md.drop(columns=hidden) if hidden else md
+        frames[name] = md
     return frames
 
 
@@ -419,11 +365,31 @@ def _mtimes(name: str) -> tuple:
 
 
 _index_lock = threading.Lock()  # builds one at a time (a large one takes seconds and ~GB)
+_indexes: dict[str, tuple[tuple, dict | None]] = {}  # dataset name -> (its tables' mtimes, its index)
 
 
 def feature_index(name: str) -> dict | None:
+    """The dataset's index, built once for each version of its tables. An index that is
+    already built is returned at once, without waiting for another dataset's build."""
+    mtimes = _mtimes(name)
+    built = _indexes.get(name)
+    if built and built[0] == mtimes:
+        return built[1]
     with _index_lock:
-        return _feature_index(name, _mtimes(name))
+        built = _indexes.get(name)
+        if built and built[0] == mtimes:  # built while this request waited
+            return built[1]
+        _indexes.pop(name, None)  # free the old version's memory before building the new one
+        index = _build_feature_index(name)
+        _indexes[name] = (mtimes, index)
+        return index
+
+
+def _forget_removed_indexes() -> None:
+    """Drop the indexes of datasets that were deleted or renamed."""
+    for name in list(_indexes):
+        if not (DATA_DIR / name / "info.json").exists():
+            _indexes.pop(name, None)
 
 
 def warm_feature_indexes() -> None:
@@ -436,8 +402,7 @@ def warm_feature_indexes() -> None:
                 print(f"Could not index {info.parent.name}: {e}", file=sys.stderr)
 
 
-@lru_cache(maxsize=16)
-def _feature_index(name: str, mtimes: tuple) -> dict | None:
+def _build_feature_index(name: str) -> dict | None:
     """None if the dataset has no feature table or none of its columns are the metadata's samples."""
     folder = DATA_DIR / name
     fpath, mpath = parquet_path(folder, "features"), parquet_path(folder, "metadata")
@@ -745,9 +710,9 @@ class MetaboliteSearch(BaseModel):
 
 
 def _dataset_names() -> list[str]:
-    """Every saved dataset the public may see, by name."""
+    """Every saved dataset, by name."""
     return sorted((i.parent.name for i in DATA_DIR.glob("*/info.json")
-                   if not i.parent.name.startswith(".") and not visibility.is_hidden(i.parent.name)),
+                   if not i.parent.name.startswith(".")),
                   key=str.lower)
 
 
@@ -854,17 +819,15 @@ def sample_metadata(
     dataset: str = Query(..., description="the sample's dataset"),
     sample: str = Query(..., description="the sample's filename, as in its metadata"),
 ):
-    """One sample's metadata: every column of its dataset's metadata table an admin hasn't
-    hidden ("" = no value)."""
-    path = parquet_path(public_dataset_dir(dataset), "metadata")
+    """One sample's metadata: every column of its dataset's metadata table ("" = no value)."""
+    path = parquet_path(dataset_dir(dataset), "metadata")
     if not path.exists():
         raise HTTPException(404, f"Dataset '{dataset}' has no metadata table.")
     md = _metadata_frame(str(path), path.stat().st_mtime)
     rows = md[md["filename"] == sample] if "filename" in md.columns else md.iloc[0:0]
     if rows.empty:
         raise HTTPException(404, f"{dataset} has no sample '{sample}'.")
-    hidden = set(visibility.hidden_columns(dataset))
-    metadata = {column: value for column, value in rows.iloc[0].to_dict().items() if column not in hidden}
+    metadata = rows.iloc[0].to_dict()
     return {"dataset": dataset, "sample": sample, "metadata": metadata}
 
 
@@ -876,7 +839,7 @@ def sample_metabolites(
     """The features (metabolites) detected in one sample, most intense first: `metabolite`,
     `row_id`, `mz`, `rt`, `annotation` and the sample's `intensity`. Read straight from the
     dataset's intensity matrix, so it is quick even for a sample with many features."""
-    public_dataset_dir(dataset)
+    dataset_dir(dataset)
     index = feature_index(dataset)
     if index is None:
         raise HTTPException(422, f"{dataset} has no feature intensities matched to its metadata's samples.")
@@ -917,14 +880,13 @@ def _lru(cache: OrderedDict, key, compute, size: int):
 
 
 @lru_cache(maxsize=8)
-def _dataset_view(name: str, mtimes: tuple, hidden_columns: tuple = ()) -> stats.DatasetView:
-    """The dataset for the statistics, without the metadata columns in hidden_columns."""
+def _dataset_view(name: str, mtimes: tuple) -> stats.DatasetView:
+    """The dataset as the statistics use it."""
     index = feature_index(name)
     if index is None:
         raise HTTPException(422, f"{name} has no feature intensities matched to its metadata's samples.")
     path = parquet_path(DATA_DIR / name, "metadata")
     md = _metadata_frame(str(path), path.stat().st_mtime).drop_duplicates("filename")
-    md = md.drop(columns=[c for c in hidden_columns if c in md.columns])
     md = md.set_index(md["filename"].to_numpy()).loc[index["samples"]]
     md.index.name = None
     return stats.DatasetView(name=name, md=md, samples=index["samples"], intensities=index["intensities"],
@@ -933,9 +895,9 @@ def _dataset_view(name: str, mtimes: tuple, hidden_columns: tuple = ()) -> stats
 
 
 def stats_view(name: str) -> stats.DatasetView:
-    """A dataset the public may see, as the statistics use it: without its hidden columns."""
-    public_dataset_dir(name)
-    return _dataset_view(name, _mtimes(name), tuple(visibility.hidden_columns(name)))
+    """A dataset as the statistics use it."""
+    dataset_dir(name)
+    return _dataset_view(name, _mtimes(name))
 
 
 @lru_cache(maxsize=8)
@@ -1020,8 +982,8 @@ STATS_TESTS = {
 
 def run_test(test: str, params: BaseModel) -> stats.Result:
     _, run, _ = STATS_TESTS[test]
-    public_dataset_dir(params.dataset)  # before the cache: a result from before it was hidden isn't served
-    key = (test, params.model_dump_json(), _mtimes(params.dataset), tuple(visibility.hidden_columns(params.dataset)))
+    dataset_dir(params.dataset)
+    key = (test, params.model_dump_json(), _mtimes(params.dataset))
     res = _lru(_result_cache, key, lambda: run(params), 32)
     res.params = params.model_dump()
     return res
@@ -1143,7 +1105,7 @@ def _tidy_jobs():
 
 
 def start_stats_job(test: str, params: BaseModel, with_report: bool) -> dict:
-    public_dataset_dir(params.dataset)   # an unknown dataset fails here, not in the job
+    dataset_dir(params.dataset)   # an unknown dataset fails here, not in the job
     _tidy_jobs()
     job_id, job = secrets.token_urlsafe(12), StatsJob(test)
     with _jobs_lock:
@@ -1214,8 +1176,6 @@ class NewDataset(BaseModel):
 class DatasetEdit(BaseModel):
     dataset_name: str | None = None
     task_id: str | None = None
-    hidden: bool | None = None                # hide the whole dataset from the public
-    hidden_columns: list[str] | None = None   # metadata columns to hide from the public (not filename)
 
 
 def _valid(check, value: str) -> str:
@@ -1226,7 +1186,7 @@ def _valid(check, value: str) -> str:
     return value
 
 
-@app.post("/api/datasets", status_code=202, dependencies=[Depends(require_admin)])
+@app.post("/api/datasets", status_code=202)
 def add_dataset(new: NewDataset):
     """Add a dataset from a GNPS2 FBMN or Everything Bagel task. The workflow is read from
     the task. The import runs in the background: watch its status in GET /api/datasets."""
@@ -1239,7 +1199,7 @@ def add_dataset(new: NewDataset):
     return {"dataset_name": name, "task_id": task_id, "status": "importing"}
 
 
-@app.post("/api/datasets/upload", status_code=202, dependencies=[Depends(require_admin)])
+@app.post("/api/datasets/upload", status_code=202)
 def upload_dataset(
     dataset_name: str = Form(...),
     features: UploadFile = File(..., description="feature table"),
@@ -1279,22 +1239,11 @@ def upload_dataset(
     return {"dataset_name": name, "task_id": None, "status": "importing"}
 
 
-@app.patch("/api/datasets/{name}", dependencies=[Depends(require_admin)])
+@app.patch("/api/datasets/{name}")
 def edit_dataset(name: str, edit: DatasetEdit):
-    """Rename a dataset (`dataset_name`), re-import it from another GNPS2 task (`task_id`,
-    in the background; the current tables stay until the new ones are ready), hide it from
-    the public or show it again (`hidden`), and/or choose which metadata columns the public
-    doesn't see (`hidden_columns`, the full list; `filename` is always shown). Hidden
-    datasets and columns stay hidden after a re-import."""
-    folder = dataset_dir(name)
-    if edit.hidden_columns is not None:
-        metadata = parquet_path(folder, "metadata")
-        known = set(_parquet_info(str(metadata), metadata.stat().st_mtime)[1]) if metadata.exists() else set()
-        unknown = [c for c in edit.hidden_columns if c not in known]
-        if unknown:
-            raise HTTPException(422, f"{name} has no metadata column {', '.join(map(repr, unknown))}.")
-        if set(edit.hidden_columns) & visibility.ALWAYS_SHOWN:
-            raise HTTPException(422, "The sample name (filename) is always shown.")
+    """Rename a dataset (`dataset_name`), and/or re-import it from another GNPS2 task
+    (`task_id`, in the background; the current tables stay until the new ones are ready)."""
+    dataset_dir(name)
     new_name = _valid(check_name, (edit.dataset_name or name).strip())
     task_id = _valid(check_task_id, edit.task_id.strip()) if edit.task_id else None
     with jobs_lock:
@@ -1306,8 +1255,6 @@ def edit_dataset(name: str, edit: DatasetEdit):
             rename_dataset(name, new_name)
             jobs.pop(name, None)  # a failed re-import's message belongs to the old name
             clear_caches()
-        if edit.hidden is not None or edit.hidden_columns is not None:
-            visibility.save(new_name, edit.hidden, edit.hidden_columns)
         info = json.loads((DATA_DIR / new_name / "info.json").read_text())
         if task_id and task_id != info.get("task_id"):
             start_import(new_name, task_id)
@@ -1315,7 +1262,7 @@ def edit_dataset(name: str, edit: DatasetEdit):
     return {"dataset_name": new_name, "status": "ready"}
 
 
-@app.delete("/api/datasets/{name}", status_code=204, dependencies=[Depends(require_admin)])
+@app.delete("/api/datasets/{name}", status_code=204)
 def remove_dataset(name: str):
     """Delete a dataset and its tables, or clear a failed import."""
     with jobs_lock:
@@ -1332,7 +1279,7 @@ def remove_dataset(name: str):
     return Response(status_code=204)
 
 
-@app.delete("/api/imports/failed", status_code=204, dependencies=[Depends(require_admin)])
+@app.delete("/api/imports/failed", status_code=204)
 def clear_failed_imports():
     """Clear every failed import: a dataset whose first import failed leaves the list,
     and a dataset whose new import failed is listed as ready again."""

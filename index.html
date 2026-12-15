@@ -1,0 +1,1401 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ocean Metabolome API</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1200px; padding: 0 1rem; color: #1a1a1a; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    h2 { font-size: 1.25rem; margin: 1rem 0 0.25rem; }
+    p { color: #555; margin-top: 0; }
+    a { color: #0b5cad; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #ddd; white-space: nowrap; }
+    th { background: #f4f6f8; font-weight: 600; position: sticky; top: 0; }
+    td.mono, .mono { font-family: ui-monospace, monospace; font-size: 0.9em; }
+    .error { color: #b00020; }
+    .tabs { display: flex; gap: 0.25rem; margin: 1rem 0 0.5rem; border-bottom: 1px solid #ccc; }
+    .tabs button { border: 1px solid #ccc; border-bottom: none; background: #f4f6f8; padding: 0.4rem 0.9rem;
+                   cursor: pointer; border-radius: 6px 6px 0 0; font: inherit; }
+    .tabs button.active { background: #fff; font-weight: 600; position: relative; top: 1px; }
+    .tabs button:disabled { color: #aaa; cursor: default; }
+    .pager { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; align-items: center; margin: 0.5rem 0; color: #444; }
+    .pager button { font: inherit; padding: 0.2rem 0.6rem; cursor: pointer; }
+    .scroll { overflow: auto; max-height: 70vh; border: 1px solid #ddd; }
+    .scroll table td, .scroll table th { font-size: 0.85em; }
+    .chips { display: flex; gap: 0.4rem; }
+    .chip { font-size: 0.85em; padding: 0.1rem 0.5rem; border-radius: 999px; border: 1px solid #9cc3e6;
+            background: #eef5fc; text-decoration: none; }
+    .chip.missing { border-color: #ddd; background: #f6f6f6; color: #999; }
+    button { font: inherit; cursor: pointer; }
+    button:disabled { cursor: default; }
+    input { font: inherit; padding: 0.25rem 0.4rem; border: 1px solid #bbb; border-radius: 4px; }
+    form.add { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; padding: 0.75rem;
+               margin-bottom: 1rem; background: #f4f6f8; border: 1px solid #ddd; border-radius: 6px; }
+    form.add input.task { width: 22rem; max-width: 100%; }
+    .hint { flex-basis: 100%; color: #666; font-size: 0.85em; }
+    td.actions { text-align: right; }
+    td.actions button { margin-left: 0.3rem; padding: 0.15rem 0.6rem; }
+    button.danger { color: #b00020; }
+    tr.editing td { background: #fffbe6; vertical-align: top; }
+    tr.editing input.task { width: 20rem; }
+    .status { color: #555; }
+    .note { font-size: 0.85em; margin-top: 0.25rem; white-space: normal; }
+    .spinner { display: inline-block; width: 0.8em; height: 0.8em; border: 2px solid #9cc3e6; border-top-color: #0b5cad;
+               border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -0.1em; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    nav.top { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin: 0.25rem 0 1rem; border-bottom: 1px solid #ddd; }
+    nav.top a { text-decoration: none; padding: 0.35rem 0; }
+    nav.top a.active { color: inherit; font-weight: 600; border-bottom: 2px solid #0b5cad; margin-bottom: -1px; }
+    /* Samples page */
+    .samples { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 1.25rem; align-items: start; }
+    aside.filters { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow: auto; padding: 0.75rem;
+                    border: 1px solid #ddd; border-radius: 6px; background: #f9fafb; }
+    @media (max-width: 800px) {
+      .samples { grid-template-columns: 1fr; }
+      aside.filters { position: static; max-height: none; }
+    }
+    .filters h3 { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: #555; margin: 0.75rem 0 0.3rem; }
+    .filters h3:first-child { margin-top: 0; }
+    .filters .note { color: #666; margin: 0 0 0.4rem; }
+    .filters input[type=search], .filters input[type=text] { width: 100%; box-sizing: border-box; }
+    label.opt { display: flex; align-items: center; gap: 0.4rem; padding: 0.12rem 0; font-size: 0.9em; cursor: pointer; }
+    label.opt .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    label.opt.zero { color: #aaa; }
+    label.opt[hidden] { display: none; }
+    label.opt button.link { visibility: hidden; }
+    label.opt:hover button.link { visibility: visible; }
+    button.link { border: none; background: none; color: #0b5cad; padding: 0; font-size: 0.8em; }
+    .count { color: #666; font-size: 0.82em; font-variant-numeric: tabular-nums; }
+    details.cat { border-top: 1px solid #e3e3e3; padding: 0.35rem 0; }
+    details.cat summary { cursor: pointer; font-size: 0.92em; }
+    details.cat .kind { color: #888; font-size: 0.8em; margin-left: 0.3rem; }
+    .badge { background: #0b5cad; color: #fff; border-radius: 999px; font-size: 0.75em; padding: 0 0.45rem; margin-left: 0.3rem; }
+    .opts { max-height: 14rem; overflow: auto; margin-top: 0.3rem; }
+    .find { margin-top: 0.3rem; font-size: 0.85em; }
+    .bulk { display: flex; gap: 0.8rem; margin-top: 0.25rem; }
+    .range { display: flex; gap: 0.4rem; margin-top: 0.3rem; }
+    .range input { width: 50%; min-width: 0; }
+    .results { transition: opacity 0.15s; min-width: 0; }
+    .results.busy { opacity: 0.55; }
+    .progress { height: 0.6rem; max-width: 32rem; margin: 0.75rem 0 0.4rem; background: #e3eaf2; border-radius: 4px; overflow: hidden; }
+    .progress .fill { height: 100%; width: 0; background: #0b5cad; transition: width 0.4s; }
+    .progress-text { display: flex; justify-content: space-between; gap: 1rem; max-width: 32rem; font-size: 0.9em; margin: 0; }
+    .summary-line { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem; }
+    .summary-line strong { font-size: 1.1em; }
+    .active-filters { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.5rem 0; }
+    .active-filters button.chip { color: #0b5cad; }
+    th.sortable { cursor: pointer; user-select: none; }
+    th.sortable:hover { background: #e8edf2; }
+    th .arrow { color: #0b5cad; }
+    .scroll th.stick, .scroll td.stick { position: sticky; left: 0; background: #fff; z-index: 1; box-shadow: 1px 0 0 #ddd; }
+    .scroll th.stick { background: #f4f6f8; z-index: 2; }
+    td.empty { color: #bbb; }
+    /* Metabolite filtering */
+    details.card { border: 1px solid #ddd; border-radius: 6px; margin-bottom: 0.9rem; background: #fff; }
+    details.card > summary { cursor: pointer; padding: 0.55rem 0.75rem; font-weight: 600; background: #f4f6f8; border-radius: 6px; }
+    details.card[open] > summary { border-bottom: 1px solid #ddd; border-radius: 6px 6px 0 0; }
+    details.card > .inner { padding: 0.75rem; }
+    .met-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.5rem; align-items: end; }
+    .met-fields label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.8em; color: #555; }
+    .met-fields .with-unit { display: flex; gap: 0.3rem; }
+    .met-fields .with-unit input { flex: 1; min-width: 0; }
+    .met-fields input { min-width: 0; }
+    .met-fields label.check { flex-direction: row; align-items: center; font-size: 0.9em; color: inherit; }
+    .met-status { margin: 0.5rem 0; font-size: 0.9em; }
+    .met-list { max-height: 65vh; overflow: auto; border: 1px solid #ddd; }
+    .met-list table td, .met-list table th { font-size: 0.85em; padding: 0.3rem 0.5rem; }
+    .met-list tbody tr { cursor: pointer; }
+    .met-list tbody tr:hover { background: #f0f6fd; }
+    .met-list tbody tr.chosen { background: #dceafa; font-weight: 600; }
+    .met-list td.name { white-space: normal; min-width: 16rem; }
+    .met-list td.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .chosen-met { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; padding: 0.6rem 0.75rem;
+                  margin-bottom: 0.6rem; border: 1px solid #9cc3e6; background: #eef5fc; border-radius: 6px; }
+    .chosen-met .what { flex: 1 1 18rem; }
+    .chosen-met .what .sub { color: #555; font-size: 0.85em; }
+    .seg { display: inline-flex; border: 1px solid #bbb; border-radius: 4px; overflow: hidden; }
+    .seg button { border: none; background: #fff; padding: 0.15rem 0.6rem; font-size: 0.85em; }
+    .seg button.on { background: #0b5cad; color: #fff; }
+    .legend { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8em; color: #555; flex-wrap: wrap; }
+    .legend .bar { width: 160px; height: 10px; border-radius: 3px;
+                   background: linear-gradient(to right, rgb(59,130,246), rgb(34,211,238), rgb(250,204,21), rgb(239,68,68)); }
+    .legend .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: -1px; }
+    .swatch { display: inline-block; width: 0.8em; height: 0.8em; border-radius: 50%; margin-right: 0.4em; vertical-align: -0.05em; }
+    td.int-none { color: #999; }
+    .depends { padding: 0.6rem 0.75rem; margin-bottom: 0.9rem; border: 1px solid #e6c766; border-left-width: 4px;
+               background: #fffbe6; border-radius: 6px; font-size: 0.9em; color: #444; }
+    .depends p { margin: 0; color: inherit; }
+    .depends .current { margin-top: 0.35rem; color: #555; }
+    /* Statistics */
+    select { font: inherit; padding: 0.2rem 0.3rem; border: 1px solid #bbb; border-radius: 4px; max-width: 100%; }
+    .field { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85em; color: #555; margin: 0.45rem 0; }
+    .field select, .field input { width: 100%; box-sizing: border-box; color: #1a1a1a; }
+    .field-row { display: flex; gap: 0.5rem; }
+    .field-row .field { flex: 1; min-width: 0; }
+    .seg.tests { display: flex; flex-wrap: wrap; width: 100%; }
+    .seg.tests button { flex: 1 1 45%; padding: 0.3rem 0.4rem; border-right: 1px solid #ddd; border-bottom: 1px solid #ddd; }
+    .pick-list { max-height: 13rem; overflow: auto; border: 1px solid #ddd; background: #fff; margin-top: 0.3rem; font-size: 0.85em; }
+    .pick-list .item { padding: 0.3rem 0.45rem; cursor: pointer; border-bottom: 1px solid #eee; }
+    .pick-list .item:hover { background: #f0f6fd; }
+    .pick-list .item.on { background: #dceafa; font-weight: 600; }
+    .picked { padding: 0.4rem 0.5rem; border: 1px solid #9cc3e6; background: #eef5fc; border-radius: 6px; font-size: 0.88em; margin-top: 0.3rem; }
+    .sel-cats { max-height: 18rem; overflow: auto; background: #fff; border: 1px solid #ddd; padding: 0.3rem 0.4rem; }
+    .sel-cats details summary { list-style: none; cursor: pointer; }
+    .sel-cats details summary::-webkit-details-marker { display: none; }
+    .sel-cats .samples-of { padding-left: 1.4rem; max-height: 12rem; overflow: auto; }
+    button.primary { background: #0b5cad; color: #fff; border: none; border-radius: 6px; padding: 0.55rem 0.9rem; width: 100%; margin-top: 0.75rem; font-weight: 600; }
+    button.primary:disabled { background: #9aa1a9; }
+    .figure { border: 1px solid #ddd; border-radius: 6px; margin: 0.9rem 0; padding: 0.6rem; background: #fff; }
+    .figure h3 { font-size: 1rem; margin: 0 0 0.4rem; }
+    .figure .plot { width: 100%; height: 470px; }
+    .md { line-height: 1.5; }
+    .md p, .md li { color: #1a1a1a; }
+    .md code { background: #f4f6f8; padding: 0 0.25rem; border-radius: 3px; }
+    .caveats li { color: #444; font-size: 0.92em; }
+    pre.json { background: #f4f6f8; border: 1px solid #ddd; border-radius: 6px; padding: 0.6rem; max-height: 30rem; overflow: auto; font-size: 0.8em; }
+    dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 1rem; }
+    dl.meta dt { color: #555; } dl.meta dd { margin: 0; }
+  </style>
+</head>
+<body>
+  <h1><a href="#" style="color:inherit;text-decoration:none">Ocean Metabolome API</a></h1>
+  <nav class="top">
+    <a href="#/datasets" data-page="datasets">Datasets</a>
+    <a href="#/samples" data-page="samples">Samples</a>
+    <a href="#/metabolites" data-page="metabolites">Metabolites</a>
+    <a href="#/stats" data-page="stats">Statistics</a>
+    <a href="/docs">API docs</a>
+  </nav>
+  <main id="main"></main>
+
+  <script>
+    const main = document.getElementById("main");
+    const ROWS = 50, COLS = 30;
+    const TABLE_NAMES = { features: "Features", metadata: "Metadata", annotations: "Annotations" };
+    const NAME_PATTERN = "[A-Za-z0-9_\\-]+", TASK_PATTERN = "[A-Za-z0-9]+";
+
+    function el(tag, attrs = {}, ...children) {
+      const e = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "class") e.className = v; else if (k.startsWith("on")) e[k] = v; else e.setAttribute(k, v);
+      }
+      for (const c of children) e.append(c instanceof Node ? c : document.createTextNode(c ?? ""));
+      return e;
+    }
+
+    async function api(path, options = {}) {
+      const r = await fetch(path, options);
+      if (!r.ok) {
+        const detail = (await r.json().catch(() => ({}))).detail;
+        const err = new Error(Array.isArray(detail) ? detail.map(d => d.msg).join("; ") : detail || "HTTP " + r.status);
+        err.status = r.status;
+        throw err;
+      }
+      return r.status === 204 ? null : r.json();
+    }
+
+    async function send(method, path, body) {
+      return api(path, { method, headers: body ? { "Content-Type": "application/json" } : {},
+                         body: body ? JSON.stringify(body) : undefined });
+    }
+
+    function showError(where, err) {
+      where.replaceChildren(el("p", { class: "error" }, "Could not load: " + err.message));
+    }
+
+    function taskLink(taskId, source) {
+      const url = source === "GNPS1"
+        ? "https://gnps.ucsd.edu/ProteoSAFe/status.jsp?task=" + encodeURIComponent(taskId)
+        : "https://gnps2.org/status?task=" + encodeURIComponent(taskId);
+      return el("a", { href: url, target: "_blank", class: "mono" }, taskId);
+    }
+
+    // ---- List of datasets, with add / edit / delete -------------------------
+    let listBox = null;     // the element the list is drawn in, while the list is shown
+    let editing = null;     // name of the dataset whose row is being edited
+    let datasets = [];
+    let pollTimer = null;
+
+    function showList() {
+      editing = null;
+      listBox = el("div", {}, el("p", {}, "Loading…"));
+      main.replaceChildren(addForm(), uploadForm(), listBox);
+      refreshList();
+    }
+
+    async function refreshList() {
+      clearTimeout(pollTimer);
+      const box = listBox;
+      try { datasets = (await api("/api/datasets")).datasets; }
+      catch (err) { if (box === listBox) showError(box, err); return; }
+      if (box !== listBox) return;   // navigated away meanwhile
+      if (!editing) drawList();      // don't wipe a row being edited
+      // while something is importing, check again every 2 s
+      if (datasets.some(d => d.status === "importing")) pollTimer = setTimeout(refreshList, 2000);
+    }
+
+    function drawList() {
+      if (!datasets.length) { listBox.replaceChildren(el("p", {}, "No datasets yet. Add one above.")); return; }
+      const body = el("tbody");
+      for (const d of datasets) body.append(d.dataset_name === editing ? editRow(d) : viewRow(d));
+      const failed = datasets.some(d => d.status === "failed");
+      listBox.replaceChildren(
+        failed ? el("p", {}, el("button", { onclick: clearFailed }, "Clear failed imports")) : "",
+        el("table", {},
+        el("thead", {}, el("tr", {}, ...["Dataset", "Workflow", "GNPS task", "Tables", ""].map(h => el("th", {}, h)))),
+        body));
+    }
+
+    function addForm() {
+      const task = el("input", { class: "task mono", placeholder: "GNPS task ID", required: "", pattern: TASK_PATTERN,
+                                 title: "Letters and digits", autocomplete: "off" });
+      const name = el("input", { placeholder: "Dataset name", required: "", pattern: NAME_PATTERN,
+                                 title: "Letters, digits, _ and -", autocomplete: "off" });
+      const button = el("button", { type: "submit" }, "Add dataset");
+      const msg = el("span");
+      const form = el("form", {
+        class: "add",
+        onsubmit: async e => {
+          e.preventDefault();
+          button.disabled = true; msg.className = ""; msg.textContent = "Starting import…";
+          try {
+            await send("POST", "/api/datasets", { task_id: task.value.trim(), dataset_name: name.value.trim() });
+            form.reset(); msg.textContent = "";
+            refreshList();
+          } catch (err) { msg.className = "error"; msg.textContent = err.message; }
+          button.disabled = false;
+        },
+      }, el("strong", {}, "Add a dataset"), task, name, button, msg,
+        el("div", { class: "hint" },
+          "A GNPS2 FBMN or Everything Bagel task, or a GNPS1 FBMN task; the workflow is detected from the task. " +
+          "Names may use letters, digits, _ and -. Large tasks take a minute or two to download."));
+      return form;
+    }
+
+    function uploadForm() {
+      const name = el("input", { name: "dataset_name", placeholder: "Dataset name", required: "", pattern: NAME_PATTERN,
+                                 title: "Letters, digits, _ and -", autocomplete: "off" });
+      const file = (field, required) => el("label", {}, field + " ",
+        el("input", { type: "file", name: field, accept: ".csv,.tsv,.txt,.xlsx,.parquet", ...(required ? { required: "" } : {}) }));
+      const button = el("button", { type: "submit" }, "Upload dataset");
+      const msg = el("span");
+      const form = el("form", {
+        class: "add",
+        onsubmit: async e => {
+          e.preventDefault();
+          const data = new FormData(form);
+          if (!form.annotations.files.length) data.delete("annotations");
+          button.disabled = true; msg.className = ""; msg.textContent = "Uploading…";
+          try {
+            await api("/api/datasets/upload", { method: "POST", body: data });
+            form.reset(); msg.textContent = "";
+            refreshList();
+          } catch (err) { msg.className = "error"; msg.textContent = err.message; }
+          button.disabled = false;
+        },
+      }, el("strong", {}, "Upload a dataset"), name, file("features", true), file("metadata", true), file("annotations", false), button, msg,
+        el("div", { class: "hint" },
+          "Tables as csv, tsv, txt, xlsx or parquet. The metadata needs filename, latitude and longitude columns; annotations are optional."));
+      return form;
+    }
+
+    async function clearFailed() {
+      try { await send("DELETE", "/api/imports/failed"); }
+      catch (err) { alert("Could not clear: " + err.message); }
+      refreshList();
+    }
+
+    function viewRow(d) {
+      const name = d.available
+        ? el("a", { href: "#" + encodeURIComponent(d.dataset_name) }, d.dataset_name)
+        : el("span", {}, d.dataset_name);
+
+      let tables;
+      if (d.status === "importing") {
+        tables = el("td", { class: "status" }, el("span", { class: "spinner" }), " ", d.step || "Importing…");
+      } else if (!d.available) {
+        tables = el("td", { class: "error note" }, "Import failed: " + d.error);
+      } else {
+        const chips = el("div", { class: "chips" });
+        for (const t of Object.keys(TABLE_NAMES)) {
+          chips.append(d.tables.includes(t)
+            ? el("a", { href: "#" + encodeURIComponent(d.dataset_name) + "/" + t, class: "chip" }, "✓ " + TABLE_NAMES[t])
+            : el("span", { class: "chip missing", title: "Not in this GNPS2 task's download" }, "✗ " + TABLE_NAMES[t]));
+        }
+        tables = el("td", {}, chips);
+        if (d.status === "failed") tables.append(el("div", { class: "error note" }, "Re-import failed: " + d.error));
+      }
+
+      const actions = el("td", { class: "actions" });
+      if (d.status === "importing") {
+        // nothing to do until it finishes
+      } else if (!d.available) {
+        actions.append(el("button", { onclick: () => remove(d) }, "Dismiss"));
+      } else {
+        actions.append(
+          el("button", { onclick: () => { editing = d.dataset_name; drawList(); } }, "Edit"),
+          el("button", { class: "danger", onclick: () => remove(d) }, "Delete"));
+      }
+      return el("tr", {}, el("td", {}, name), el("td", {}, d.workflow ?? "—"),
+                el("td", {}, d.task_id ? taskLink(d.task_id, d.source) : ""), tables, actions);
+    }
+
+    function editRow(d) {
+      const name = el("input", { value: d.dataset_name, required: "", pattern: NAME_PATTERN, title: "Letters, digits, _ and -" });
+      const task = el("input", { class: "task mono", value: d.task_id || "", required: "", pattern: TASK_PATTERN, title: "Letters and digits" });
+      const msg = el("div", { class: "error note" });
+      const done = () => { editing = null; refreshList(); };
+
+      async function save() {
+        if (!name.reportValidity() || !task.reportValidity()) return;
+        const body = {};
+        if (name.value.trim() !== d.dataset_name) body.dataset_name = name.value.trim();
+        if (task.value.trim() !== d.task_id) {
+          if (!confirm(`Download GNPS2 task ${task.value.trim()} and replace the tables of "${d.dataset_name}"?`)) return;
+          body.task_id = task.value.trim();
+        }
+        if (!Object.keys(body).length) return done();
+        try { await send("PATCH", "/api/datasets/" + encodeURIComponent(d.dataset_name), body); done(); }
+        catch (err) { msg.textContent = err.message; }
+      }
+      const onkeydown = e => { if (e.key === "Enter") save(); if (e.key === "Escape") done(); };
+      name.onkeydown = task.onkeydown = onkeydown;
+
+      return el("tr", { class: "editing" },
+        el("td", {}, name),
+        el("td", {}, d.workflow ?? "—"),
+        el("td", {}, task, el("div", { class: "note status" }, "A new task ID downloads that task's tables")),
+        el("td", {}, msg),
+        el("td", { class: "actions" },
+          el("button", { onclick: save }, "Save"),
+          el("button", { onclick: done }, "Cancel")));
+    }
+
+    async function remove(d) {
+      if (d.available && !confirm(`Delete "${d.dataset_name}" and its tables from the server?`)) return;
+      try { await send("DELETE", "/api/datasets/" + encodeURIComponent(d.dataset_name)); }
+      catch (err) { alert("Could not delete: " + err.message); }
+      refreshList();
+    }
+
+    // ---- One dataset: tabs for its three tables, its samples and its metabolites ----
+    const LISTS = { samples: "Samples", metabolites: "Metabolites" };
+
+    async function showDataset(name, table) {
+      main.replaceChildren(el("p", {}, "Loading…"));
+      let ds;
+      try { ds = await api("/api/datasets/" + encodeURIComponent(name)); }
+      catch (err) { showError(main, err); return; }
+
+      if (!ds.tables[table] && !LISTS[table]) table = Object.keys(TABLE_NAMES).find(t => ds.tables[t]) || "features";
+      const tabs = el("div", { class: "tabs" });
+      for (const t of Object.keys(TABLE_NAMES)) {
+        const size = ds.tables[t];
+        tabs.append(el("button", {
+          class: t === table ? "active" : "",
+          onclick: () => { location.hash = encodeURIComponent(name) + "/" + t; },
+          ...(size ? {} : { disabled: "" }),
+        }, TABLE_NAMES[t] + (size ? ` (${size.rows.toLocaleString()} × ${size.columns.toLocaleString()})` : " (none)")));
+      }
+      for (const [t, text] of Object.entries(LISTS))
+        tabs.append(el("button", { class: t === table ? "active" : "",
+                                   onclick: () => { location.hash = encodeURIComponent(name) + "/" + t; } }, text));
+      const view = el("div");
+      main.replaceChildren(
+        el("p", {}, el("a", { href: "#" }, "← All datasets")),
+        el("h2", {}, ds.dataset_name),
+        el("p", {}, `${ds.workflow} · ${ds.source} task `, taskLink(ds.task_id, ds.source)),
+        tabs, view);
+      if (LISTS[table]) loadList(view, name, table, 0);
+      else if (ds.tables[table]) loadTable(view, name, table, 0, 0);
+    }
+
+    async function loadTable(view, name, table, offset, colOffset) {
+      view.replaceChildren(el("p", {}, "Loading…"));
+      let t;
+      try {
+        t = await api(`/api/datasets/${encodeURIComponent(name)}/tables/${table}` +
+                      `?offset=${offset}&limit=${ROWS}&col_offset=${colOffset}&col_limit=${COLS}`);
+      } catch (err) { showError(view, err); return; }
+
+      const go = (o, c) => () => loadTable(view, name, table, o, c);
+      const lastRow = Math.min(offset + ROWS, t.total_rows);
+      const lastCol = Math.min(colOffset + COLS, t.total_columns);
+      const pager = el("div", { class: "pager" },
+        el("span", {},
+          el("button", { onclick: go(Math.max(0, offset - ROWS), colOffset), ...(offset ? {} : { disabled: "" }) }, "‹ Prev rows"), " ",
+          `Rows ${(offset + 1).toLocaleString()}–${lastRow.toLocaleString()} of ${t.total_rows.toLocaleString()}`, " ",
+          el("button", { onclick: go(offset + ROWS, colOffset), ...(lastRow < t.total_rows ? {} : { disabled: "" }) }, "Next rows ›")));
+      if (t.total_columns > COLS) {
+        pager.append(el("span", {},
+          el("button", { onclick: go(offset, Math.max(0, colOffset - COLS)), ...(colOffset ? {} : { disabled: "" }) }, "‹ Prev columns"), " ",
+          `Columns ${(colOffset + 1).toLocaleString()}–${lastCol.toLocaleString()} of ${t.total_columns.toLocaleString()}`, " ",
+          el("button", { onclick: go(offset, colOffset + COLS), ...(lastCol < t.total_columns ? {} : { disabled: "" }) }, "Next columns ›")));
+      }
+
+      const body = el("tbody");
+      for (const row of t.rows) body.append(el("tr", {}, ...row.map(v => el("td", {}, v === null ? "" : String(v)))));
+      view.replaceChildren(pager,
+        el("div", { class: "scroll" }, el("table", {},
+          el("thead", {}, el("tr", {}, ...t.columns.map(c => el("th", {}, c)))), body)));
+    }
+
+    // GET /api/samples or /api/metabolites for one dataset, a page at a time
+    async function loadList(view, name, kind, offset) {
+      view.replaceChildren(el("p", {}, "Loading…"));
+      let r;
+      try { r = await api(`/api/${kind}?dataset=${encodeURIComponent(name)}&offset=${offset}&limit=${ROWS}`); }
+      catch (err) { showError(view, err); return; }
+      const rows = r[kind];
+      const go = o => () => loadList(view, name, kind, o);
+      const last = Math.min(offset + ROWS, r.total);
+      const pager = el("div", { class: "pager" }, el("span", {},
+        el("button", { onclick: go(Math.max(0, offset - ROWS)), ...(offset ? {} : { disabled: "" }) }, "‹ Prev"), " ",
+        r.total ? `Rows ${(offset + 1).toLocaleString()}–${last.toLocaleString()} of ${r.total.toLocaleString()}` : "No rows", " ",
+        el("button", { onclick: go(offset + ROWS), ...(last < r.total ? {} : { disabled: "" }) }, "Next ›")));
+      if (r.datasets_without_features?.length)
+        pager.append(el("span", { class: "note status" }, "No feature intensities matched to this dataset's samples."));
+      const columns = rows.length ? Object.keys(rows[0]).filter(c => c !== "dataset") : [];
+      const body = el("tbody");
+      for (const row of rows) body.append(el("tr", {}, ...columns.map(c =>
+        kind === "samples" && c === "filename"
+          ? el("td", { class: "mono" }, el("a", { href: sampleHash(name, row[c]) }, row[c]))
+          : el("td", {}, row[c] === null ? "" : String(row[c])))));
+      view.replaceChildren(pager, el("div", { class: "scroll" }, el("table", {},
+        el("thead", {}, el("tr", {}, ...columns.map(c => el("th", {}, label(c))))), body)));
+    }
+
+    // ---- One sample: its metadata and the metabolites detected in it -------------
+    const sampleHash = (dataset, sample) => "#/sample/" + encodeURIComponent(dataset) + "/" + encodeURIComponent(sample);
+
+    async function showSample(dataset, sample) {
+      main.replaceChildren(el("p", {}, "Loading…"));
+      const q = `?dataset=${encodeURIComponent(dataset)}&sample=${encodeURIComponent(sample)}`;
+      let md;
+      try { md = await api("/api/samples/metadata" + q); }
+      catch (err) { showError(main, err); return; }
+      const mets = el("div", {}, el("p", {}, "Loading metabolites…"));
+      main.replaceChildren(
+        el("p", {}, el("a", { href: "#" + encodeURIComponent(dataset) + "/samples" }, "← " + dataset + " samples")),
+        el("h2", { class: "mono" }, sample),
+        el("h3", {}, "Metadata"),
+        el("dl", { class: "meta" }, ...Object.entries(md.metadata).flatMap(([k, v]) => [el("dt", {}, label(k)), el("dd", {}, v === "" ? "—" : v)])),
+        el("h3", {}, "Detected metabolites"), mets);
+      let r;
+      try { r = await api("/api/samples/metabolites" + q); }
+      catch (err) { showError(mets, err); return; }
+      const body = el("tbody", {}, ...r.metabolites.slice(0, 500).map(m => el("tr", {},
+        el("td", { class: "mono" }, m.row_id), el("td", { class: "num" }, m.mz == null ? "—" : m.mz.toFixed(4)),
+        el("td", { class: "num" }, m.rt == null ? "—" : m.rt.toFixed(2)), el("td", { class: "num" }, sci(m.intensity)),
+        el("td", {}, m.annotation || ""))));
+      mets.replaceChildren(
+        el("p", { class: "status" }, `${r.total.toLocaleString()} metabolites detected, most intense first` + (r.total > 500 ? " (first 500 shown)" : "")),
+        el("div", { class: "scroll" }, el("table", {},
+          el("thead", {}, el("tr", {}, ...["Row ID", "m/z", "RT", "Intensity", "Annotation"].map(h => el("th", {}, h)))), body)));
+    }
+
+    // ---- Samples: filter every dataset's samples by metadata category --------
+    // S is kept while you browse other pages, so coming back keeps your filters.
+    const S = { datasets: null /* null = every dataset */, search: "", filters: {}, sort: null, desc: false,
+                offset: 0, open: new Set(),
+                // metabolite filtering: the search fields, and the feature whose intensities are shown
+                mq: { row_id: "", mz: "", mz_tolerance: "10", mz_unit: "ppm", rt_min: "", rt_max: "", annotation: "", annotated_only: false }, metOffset: 0,
+                metabolite: null /* {dataset, metabolite} */, metaboliteInfo: null /* the chosen row, for its name */, detectedOnly: false, scale: "log" };
+    let samplesView = null, metView = null, sampleSeq = 0, searchTimer = null;
+    const label = c => c === "dataset" ? "Dataset" : c === "filename" ? "Sample" : c === "intensity" ? "Intensity" : c.replace(/^ATTRIBUTE_/, "").replace(/_/g, " ");
+    const fmt = x => Number(x).toLocaleString(undefined, { maximumFractionDigits: 4 });
+    const postJSON = body => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+    function sampleQuery() {
+      return { datasets: S.datasets, search: S.search, filters: S.filters, sort: S.sort, desc: S.desc,
+               offset: S.offset, limit: ROWS, metabolite: S.metabolite, detected_only: !!S.metabolite && S.detectedOnly };
+    }
+
+    function showSamples() {
+      const panel = el("aside", { class: "filters" }, el("p", {}, "Loading…"));
+      const body = el("div");
+      const results = el("section", { class: "results" }, body);
+      samplesView = { panel, results, body, signature: null };
+      main.replaceChildren(el("div", { class: "samples" }, panel, results));
+      loadSamples();
+    }
+
+    // sample filters changed (the Metabolites tab reads them when it opens)
+    function refilter() { S.offset = 0; S.metOffset = 0; loadSamples(); }
+
+    async function loadSamples() {
+      const view = samplesView, seq = ++sampleSeq;
+      view.body.classList.add("busy");
+      let r;
+      try { r = await api("/api/samples/search", postJSON(sampleQuery())); }
+      catch (err) {
+        if (seq !== sampleSeq || view !== samplesView) return;
+        if (err.status === 404 && S.datasets) { S.datasets = null; return refilter(); }  // a dataset was deleted
+        view.body.classList.remove("busy");
+        showError(view.body, err);
+        return;
+      }
+      if (seq !== sampleSeq || view !== samplesView) return;   // a newer request or another page
+      for (const c of r.ignored_filters) delete S.filters[c];  // not shared by the selected datasets
+      if (r.metabolite && !r.metabolite.found) {                // its dataset was deselected or re-imported
+        S.metabolite = S.metaboliteInfo = null;
+        if (S.sort === "intensity") S.sort = null;
+        return loadSamples();
+      }
+      const signature = r.datasets.map(d => d.dataset_name + (d.selected ? "+" : "-")).join() + "|" +
+                        r.categories.map(c => c.column + ":" + c.kind).join();
+      if (signature !== view.signature) { view.signature = signature; drawFilterPanel(view, r); }
+      updateFilterPanel(view, r);
+      drawSampleResults(view, r);
+      if (r.ignored_filters.length)
+        view.body.prepend(el("p", { class: "note status" }, `Removed the ${r.ignored_filters.map(label).join(", ")} filter${r.ignored_filters.length > 1 ? "s" : ""}: not every selected dataset has that category.`));
+      view.body.classList.remove("busy");
+    }
+
+    function drawFilterPanel(view, r) {
+      const refs = view.refs = { datasets: {}, cats: {} };
+      const names = r.datasets.map(d => d.dataset_name);
+      const selected = r.datasets.filter(d => d.selected).map(d => d.dataset_name);
+      const setDatasets = list => { S.datasets = list.length === names.length ? null : list; refilter(); };
+
+      const search = el("input", { type: "search", placeholder: "Sample name contains…", value: S.search });
+      search.oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { S.search = search.value; refilter(); }, 250); };
+      refs.search = search;
+      const parts = [];
+      if (r.sample_column) parts.push(el("h3", {}, "Search"), search);
+
+      parts.push(el("h3", {}, "Datasets"));
+      for (const d of r.datasets) {
+        const cb = el("input", { type: "checkbox", ...(d.selected ? { checked: "" } : {}) });
+        cb.onchange = () => {
+          const list = names.filter(n => refs.datasets[n].cb.checked);
+          if (!list.length) { cb.checked = true; return; }
+          setDatasets(list);
+        };
+        const count = el("span", { class: "count" });
+        refs.datasets[d.dataset_name] = { cb, count };
+        parts.push(el("label", { class: "opt" }, cb, el("span", { class: "name", title: d.dataset_name }, d.dataset_name), count,
+          el("button", { type: "button", class: "link", title: "Show only this dataset",
+                         onclick: e => { e.preventDefault(); setDatasets([d.dataset_name]); } }, "only")));
+      }
+      if (selected.length < names.length)
+        parts.push(el("button", { type: "button", class: "link", onclick: () => setDatasets(names) }, "Select all datasets"));
+
+      parts.push(el("h3", {}, "Metadata categories"),
+        el("p", { class: "note" }, selected.length === 1
+          ? `All ${r.categories.length} categories of ${selected[0]}.`
+          : `The ${r.categories.length} categories all ${selected.length} selected datasets share.` +
+            (selected.length < names.length ? "" : " Pick fewer datasets to see more.")));
+      for (const c of r.categories) parts.push(categoryFilter(c, refs));
+      view.panel.replaceChildren(...parts);
+    }
+
+    function categoryFilter(c, refs) {
+      const col = c.column;
+      const badge = el("span", { class: "badge", hidden: "" });
+      const det = el("details", { class: "cat", ...(S.open.has(col) || S.filters[col] ? { open: "" } : {}) },
+        el("summary", {}, col === "filename" ? "Sample (filename)" : label(col), el("span", { class: "kind" }, c.kind === "values" ? c.values.length.toLocaleString() : c.kind === "range" ? "range" : "text"), badge));
+      det.ontoggle = () => det.open ? S.open.add(col) : S.open.delete(col);
+      const ref = refs.cats[col] = { kind: c.kind, badge, inputs: [] };
+      det.title = col;
+
+      if (c.kind === "values") {
+        const opts = el("div", { class: "opts" });
+        ref.options = new Map();
+        const change = () => {
+          const values = [...ref.options].filter(([, o]) => o.cb.checked).map(([v]) => v);
+          if (values.length) S.filters[col] = { values }; else delete S.filters[col];
+          refilter();
+        };
+        for (const v of c.values) {
+          const cb = el("input", { type: "checkbox" });
+          cb.onchange = change;
+          const count = el("span", { class: "count" });
+          const row = el("label", { class: "opt" }, cb, el("span", { class: "name", title: v.value }, v.value === "" ? "(empty)" : v.value), count);
+          ref.options.set(v.value, { cb, count, row });
+          opts.append(row);
+        }
+        if (c.values.length > 10) {
+          const find = el("input", { type: "search", class: "find", placeholder: `Find among ${c.values.length.toLocaleString()} values…` });
+          find.oninput = () => {
+            const q = find.value.toLowerCase();
+            for (const [v, o] of ref.options) o.row.hidden = !!q && !v.toLowerCase().includes(q);
+          };
+          // tick or untick every value the find box shows (e.g. all names containing "blank")
+          const setShown = on => () => {
+            for (const o of ref.options.values()) if (!o.row.hidden) o.cb.checked = on;
+            change();
+          };
+          det.append(find, el("div", { class: "bulk" },
+            el("button", { type: "button", class: "link", onclick: setShown(true) }, "Tick all shown"),
+            el("button", { type: "button", class: "link", onclick: setShown(false) }, "Untick all shown")));
+        }
+        det.append(opts);
+      } else if (c.kind === "range") {
+        const lo = el("input", { type: "number", step: "any", placeholder: "min " + fmt(c.min) });
+        const hi = el("input", { type: "number", step: "any", placeholder: "max " + fmt(c.max) });
+        lo.onchange = hi.onchange = () => {
+          const f = {};
+          if (lo.value !== "") f.min = Number(lo.value);
+          if (hi.value !== "") f.max = Number(hi.value);
+          if (Object.keys(f).length) S.filters[col] = f; else delete S.filters[col];
+          refilter();
+        };
+        ref.inputs = [lo, hi];
+        det.append(el("div", { class: "range" }, lo, hi));
+      } else {
+        const t = el("input", { type: "text", placeholder: "contains…" });
+        t.onchange = () => { if (t.value.trim()) S.filters[col] = { contains: t.value.trim() }; else delete S.filters[col]; refilter(); };
+        ref.inputs = [t];
+        det.append(el("div", { class: "range" }, t), el("div", { class: "note" }, `${c.distinct} distinct values`));
+      }
+      return det;
+    }
+
+    // counts and checkbox states, without redrawing (keeps scroll positions and focus)
+    function updateFilterPanel(view, r) {
+      const { refs } = view;
+      const checked = r.datasets.filter(d => d.selected).length;
+      for (const d of r.datasets) {
+        const { cb, count } = refs.datasets[d.dataset_name];
+        cb.checked = d.selected;
+        cb.disabled = d.selected && checked === 1;
+        count.textContent = d.selected ? `${d.matching.toLocaleString()} / ${d.samples.toLocaleString()}` : d.samples.toLocaleString();
+      }
+      if (document.activeElement !== refs.search) refs.search.value = S.search;
+      for (const c of r.categories) {
+        const ref = refs.cats[c.column], f = S.filters[c.column];
+        if (c.kind === "values") {
+          for (const v of c.values) {
+            const o = ref.options.get(v.value);
+            o.count.textContent = v.count.toLocaleString();
+            o.cb.checked = !!f?.values?.includes(v.value);
+            o.row.classList.toggle("zero", v.count === 0 && !o.cb.checked);
+          }
+          ref.badge.textContent = f ? f.values.length : "";
+        } else if (c.kind === "range") {
+          ref.inputs[0].value = f?.min ?? ""; ref.inputs[1].value = f?.max ?? "";
+          ref.badge.textContent = "on";
+        } else {
+          ref.inputs[0].value = f?.contains ?? "";
+          ref.badge.textContent = "on";
+        }
+        ref.badge.hidden = !f;
+      }
+    }
+
+    function describeFilter(col, f) {
+      if (f.values) {
+        const shown = f.values.slice(0, 3).map(v => v === "" ? "(empty)" : v).join(", ");
+        return f.values.length > 3 ? `${shown} and ${(f.values.length - 3).toLocaleString()} more` : shown;
+      }
+      if (f.contains) return `contains "${f.contains}"`;
+      if (f.min != null && f.max != null) return `${fmt(f.min)} – ${fmt(f.max)}`;
+      return f.min != null ? `≥ ${fmt(f.min)}` : `≤ ${fmt(f.max)}`;
+    }
+
+    function drawSampleResults(view, r) {
+      const selected = r.datasets.filter(d => d.selected);
+      const inSelected = selected.reduce((n, d) => n + d.samples, 0);
+      const breakdown = selected.length > 1
+        ? " · " + selected.map(d => `${d.dataset_name} ${d.matching.toLocaleString()}`).join(" · ") : "";
+
+      const chips = el("div", { class: "active-filters" });
+      const active = Object.entries(S.filters);
+      if (S.search) active.unshift(["Sample name", { contains: S.search }]);
+      for (const [col, f] of active) {
+        chips.append(el("button", { class: "chip", title: "Remove this filter", onclick: () => {
+          if (col === "Sample name") S.search = ""; else delete S.filters[col];
+          refilter();
+        } }, `${col === "Sample name" ? col : label(col)}: ${describeFilter(col, f)} ✕`));
+      }
+      if (active.length > 1 || (active.length && S.datasets))
+        chips.append(el("button", { class: "link", onclick: () => { S.filters = {}; S.search = ""; S.datasets = null; refilter(); } }, "Reset all"));
+
+      const lastRow = Math.min(r.offset + ROWS, r.total);
+      const go = o => () => { S.offset = o; loadSamples(); };
+      const pager = el("div", { class: "pager" }, el("span", {},
+        el("button", { onclick: go(Math.max(0, r.offset - ROWS)), ...(r.offset ? {} : { disabled: "" }) }, "‹ Prev"), " ",
+        r.total ? `Rows ${(r.offset + 1).toLocaleString()}–${lastRow.toLocaleString()} of ${r.total.toLocaleString()}` : "No rows", " ",
+        el("button", { onclick: go(r.offset + ROWS), ...(lastRow < r.total ? {} : { disabled: "" }) }, "Next ›")));
+
+      // the sample name first (kept in view when scrolling sideways), the dataset, the intensity, then the categories
+      const sampleIdx = r.sample_column ? r.columns.indexOf(r.sample_column) : -1;
+      const intIdx = r.columns.indexOf("intensity");
+      const order = [...(sampleIdx >= 0 ? [sampleIdx] : []), 0, ...(intIdx >= 0 ? [intIdx] : []),
+                     ...r.columns.map((_, i) => i).filter(i => i > 0 && i !== sampleIdx && i !== intIdx)];
+      const scale = intensityScale(r.metabolite);
+      const head = el("tr");
+      for (const i of order) {
+        const col = r.columns[i];
+        const arrow = S.sort === col ? (S.desc ? " ▼" : " ▲") : "";
+        head.append(el("th", { class: "sortable" + (i === sampleIdx ? " stick" : ""), title: col + " (click to sort)",
+          onclick: () => { if (S.sort === col) S.desc = !S.desc; else { S.sort = col; S.desc = false; } loadSamples(); } },
+          label(col), el("span", { class: "arrow" }, arrow)));
+      }
+      const body = el("tbody");
+      for (const row of r.rows) {
+        body.append(el("tr", {}, ...order.map(i => {
+          const v = row[i];
+          if (i === 0) return el("td", {}, el("a", { href: "#" + encodeURIComponent(v) + "/metadata" }, v));
+          if (i === sampleIdx) return el("td", { class: "mono stick" }, el("a", { href: sampleHash(row[0], v) }, v));
+          if (i === intIdx) {
+            if (v === null) return el("td", { class: "int-none", title: `Not a sample of ${S.metabolite.dataset}` }, "—");
+            if (v === 0) return el("td", { class: "int-none num" }, "not detected");
+            return el("td", { class: "num" }, el("span", { class: "swatch", style: `background:${scale.color(v)}` }), v.toExponential(2));
+          }
+          return v === "" ? el("td", { class: "empty" }, "—") : el("td", {}, v);
+        })));
+      }
+
+      view.body.replaceChildren(
+        ...(r.metabolite ? [chosenMetabolite(r.metabolite, scale)] : []),
+        el("div", { class: "summary-line" },
+          el("span", {}, el("strong", {}, `${r.total.toLocaleString()} samples`),
+            ` of ${inSelected.toLocaleString()}${breakdown}`)),
+        chips, pager,
+        r.rows.length
+          ? el("div", { class: "scroll" }, el("table", {}, el("thead", {}, head), body))
+          : el("p", {}, "No samples match these filters."));
+    }
+
+    // ---- Metabolite filtering --------------------------------------------------
+    // Features detected in the filtered samples, found by row ID,
+    // m/z, RT or annotation, most widely detected first; choosing one colours every
+    // filtered sample by its intensity (cool → warm, log10 or linear; grey = not detected).
+    let metSeq = 0, metTimer = null;
+    const MET_ROWS = 100;
+
+    function intensityRamp(t) {
+      const stops = [[0, [59, 130, 246]], [0.35, [34, 211, 238]], [0.65, [250, 204, 21]], [1, [239, 68, 68]]];
+      t = Math.max(0, Math.min(1, t));
+      let i = 0;
+      while (i < stops.length - 2 && t > stops[i + 1][0]) i++;
+      const [t0, c0] = stops[i], [t1, c1] = stops[i + 1];
+      const u = (t - t0) / (t1 - t0);
+      return `rgb(${c0.map((c, k) => Math.round(c + (c1[k] - c) * u)).join(",")})`;
+    }
+
+    // intensity -> colour, over the detected samples' range (log10 or linear)
+    function intensityScale(m) {
+      const f = v => S.scale === "log" ? Math.log10(v) : v;
+      const lo = m?.min ? f(m.min) : 0, hi = m?.max ? f(m.max) : 1, range = hi - lo || 1;
+      return { color: v => intensityRamp((f(v) - lo) / range) };
+    }
+
+    const sci = v => v == null ? "—" : Number(v).toExponential(2);
+    const metName = m => m.metabolite.split("&")[0];
+
+    function metaboliteCard() {
+      const fields = {};
+      const changed = (key, value) => { S.mq[key] = value; S.metOffset = 0; clearTimeout(metTimer); metTimer = setTimeout(loadMetabolites, 300); };
+      const input = (key, placeholder, number) => {
+        const i = el("input", { type: number ? "number" : "search", placeholder, value: S.mq[key], ...(number ? { step: "any", min: "0" } : {}) });
+        i.oninput = () => changed(key, i.value);
+        fields[key] = i;
+        return i;
+      };
+      const field = (key, text, placeholder, number) => el("label", {}, text, input(key, placeholder, number));
+      const unit = el("select", {}, ...["ppm", "da"].map(u => el("option", { value: u, ...(S.mq.mz_unit === u ? { selected: "" } : {}) }, u === "da" ? "Da" : "ppm")));
+      unit.onchange = () => changed("mz_unit", unit.value);
+      const annotated = el("input", { type: "checkbox", ...(S.mq.annotated_only ? { checked: "" } : {}) });
+      annotated.onchange = () => { S.mq.annotated_only = annotated.checked; S.metOffset = 0; loadMetabolites(); };
+      const status = el("div", { class: "met-status status" }, "Loading…");
+      const list = el("div");
+      const card = el("details", { class: "card", open: "" },
+        el("summary", {}, "Metabolite filtering"),
+        el("div", { class: "inner" },
+          el("div", { class: "met-fields" },
+            field("row_id", "Row ID", "e.g. 5748"),
+            field("mz", "m/z", "e.g. 254.143", true),
+            el("label", {}, "m/z tolerance ±", el("span", { class: "with-unit" }, input("mz_tolerance", "10", true), unit)),
+            field("rt_min", "RT from (min)", "e.g. 7.5", true),
+            field("rt_max", "RT to (min)", "e.g. 7.8", true),
+            field("annotation", "Annotation name", "e.g. irgarol"),
+            el("label", { class: "check" }, annotated, "Annotated only")),
+          status, list));
+      let rowsByKey = new Map();
+      return {
+        card, status, list,
+        draw(r) {
+          const multi = Object.keys(r.measured).length > 1;
+          status.textContent = r.total
+            ? `${r.total.toLocaleString()} features from ${Object.keys(r.measured).length} dataset${Object.keys(r.measured).length > 1 ? "s" : ""}` +
+              ` detected in the ${r.samples.toLocaleString()} filtered samples, most widely detected first` +
+              " · click one to see its intensity in each sample on the Samples tab"
+            : `No features match, among the ${r.samples.toLocaleString()} filtered samples.`;
+          if (r.datasets_without_features.length)
+            status.append(el("div", { class: "note" }, `No feature intensities for: ${r.datasets_without_features.join(", ")} (its feature table's sample columns don't match its metadata filenames).`));
+          rowsByKey = new Map();
+          if (!r.metabolites.length) { list.replaceChildren(); return; }
+          const body = el("tbody");
+          for (const m of r.metabolites) {
+            const tr = el("tr", { onclick: () => chooseMetabolite(m) },
+              el("td", { class: "name" }, el("span", { class: "mono" }, metName(m)),
+                el("div", { class: "note" }, m.annotation || el("span", { class: "status" }, "(no annotation)"))),
+              ...(multi ? [el("td", {}, m.dataset)] : []),
+              el("td", { class: "num" }, m.mz == null ? "—" : m.mz.toFixed(4)),
+              el("td", { class: "num" }, m.rt == null ? "—" : m.rt.toFixed(2)),
+              el("td", { class: "num", title: `${m.detected} of ${m.measured} filtered samples` },
+                `${m.detected.toLocaleString()} / ${m.measured.toLocaleString()}`),
+              el("td", { class: "num" }, sci(m.max_intensity)));
+            rowsByKey.set(m.dataset + "\n" + m.metabolite, tr);
+            body.append(tr);
+          }
+          const last = Math.min(r.offset + MET_ROWS, r.total);
+          const go = o => () => { S.metOffset = o; loadMetabolites(); };
+          const pager = el("div", { class: "pager" }, el("span", {},
+            el("button", { onclick: go(Math.max(0, r.offset - MET_ROWS)), ...(r.offset ? {} : { disabled: "" }) }, "‹ Prev"), " ",
+            `Features ${(r.offset + 1).toLocaleString()}–${last.toLocaleString()} of ${r.total.toLocaleString()}`, " ",
+            el("button", { onclick: go(r.offset + MET_ROWS), ...(last < r.total ? {} : { disabled: "" }) }, "Next ›")));
+          list.replaceChildren(pager, el("div", { class: "met-list" }, el("table", {},
+            el("thead", {}, el("tr", {}, ...["Metabolite", ...(multi ? ["Dataset"] : []), "m/z", "RT", "Detected in", "Max intensity"]
+              .map(h => el("th", {}, h)))), body)));
+          this.highlight();
+        },
+        highlight() {
+          const key = S.metabolite && S.metabolite.dataset + "\n" + S.metabolite.metabolite;
+          for (const [k, tr] of rowsByKey) tr.classList.toggle("chosen", k === key);
+        },
+      };
+    }
+
+    // The Metabolites tab: the metabolite search, over the samples the Samples tab's filters keep
+    function showMetabolites() {
+      const note = el("div", { class: "depends" });
+      const chosen = el("div");
+      const met = metaboliteCard();
+      metView = { note, chosen, met };
+      main.replaceChildren(note, chosen, met.card);
+      drawDependsNote(null);
+      drawChosen();
+      loadMetabolites();
+    }
+
+    // Metabolite filtering only looks at the samples that Sample filtering keeps
+    function drawDependsNote(r) {
+      const active = Object.entries(S.filters).map(([c, f]) => `${label(c)}: ${describeFilter(c, f)}`);
+      if (S.search) active.unshift(`Sample name: contains "${S.search}"`);
+      const current = [
+        S.datasets ? `datasets ${S.datasets.join(", ")}` : "all datasets",
+        active.length ? active.join(" · ") : "no sample filters",
+      ].join(" · ");
+      metView.note.replaceChildren(
+        el("p", {}, el("strong", {}, "Depends on sample filtering. "),
+          "Only features detected in the samples kept by the ", el("a", { href: "#/samples" }, "Samples"),
+          " tab's filters are listed here, and the detection counts are out of those samples. Change the sample filters there to search other samples."),
+        el("p", { class: "current" }, r ? `Now: ${r.samples.toLocaleString()} samples (${current}).` : `Now: ${current}.`));
+    }
+
+    function drawChosen() {
+      const m = S.metabolite && S.metaboliteInfo;
+      metView.chosen.replaceChildren(...(m ? [el("div", { class: "chosen-met" },
+        el("div", { class: "what" },
+          el("strong", {}, m.annotation || metName(m)),
+          el("div", { class: "sub mono" }, `${m.dataset} · row ${m.row_id} · m/z ${m.mz?.toFixed(4) ?? "—"} · RT ${m.rt?.toFixed(2) ?? "—"}`)),
+        el("a", { href: "#/samples" }, "See its intensity in each sample →"),
+        el("button", { class: "link", onclick: () => chooseMetabolite(null) }, "Clear ✕"))] : []));
+    }
+
+    // the search fields as /api/metabolites/search takes them: numbers, or null when empty
+    function metaboliteFilters() {
+      const num = v => v === "" || !isFinite(Number(v)) ? null : Number(v);
+      const tol = num(S.mq.mz_tolerance);
+      return { row_id: S.mq.row_id, annotation: S.mq.annotation, annotated_only: S.mq.annotated_only,
+               mz: num(S.mq.mz) > 0 ? num(S.mq.mz) : null, mz_tolerance: tol > 0 ? tol : 10, mz_unit: S.mq.mz_unit,
+               rt_min: num(S.mq.rt_min), rt_max: num(S.mq.rt_max) };
+    }
+
+    async function loadMetabolites() {
+      const view = metView, seq = ++metSeq;
+      if (!view) return;
+      view.met.status.textContent = "Searching… (the first search after an import reads the feature tables, which takes a few seconds)";
+      let r;
+      try {
+        const { sort, desc, offset, limit, metabolite, detected_only, ...samples } = sampleQuery();
+        r = await api("/api/metabolites/search", postJSON({ samples, ...metaboliteFilters(), offset: S.metOffset, limit: MET_ROWS }));
+      } catch (err) {
+        if (seq !== metSeq || view !== metView) return;
+        if (err.status === 404 && S.datasets) { S.datasets = null; return loadMetabolites(); }  // a dataset was deleted
+        view.met.status.textContent = "Could not search: " + err.message;
+        return;
+      }
+      if (seq !== metSeq || view !== metView) return;
+      drawDependsNote(r);
+      view.met.draw(r);
+    }
+
+    function chooseMetabolite(m) {
+      S.metabolite = m ? { dataset: m.dataset, metabolite: m.metabolite } : null;
+      S.metaboliteInfo = m;
+      if (m) { S.sort = "intensity"; S.desc = true; }
+      else if (S.sort === "intensity") S.sort = null;
+      S.offset = 0;
+      if (samplesView) loadSamples();
+      if (metView) { drawChosen(); metView.met.highlight(); }
+    }
+
+    function chosenMetabolite(m, scale) {
+      const seg = el("span", { class: "seg" }, ...["log", "linear"].map(mode =>
+        el("button", { class: S.scale === mode ? "on" : "", onclick: () => { S.scale = mode; loadSamples(); } },
+          mode === "log" ? "Log10" : "Linear")));
+      const only = el("input", { type: "checkbox", ...(S.detectedOnly ? { checked: "" } : {}) });
+      only.onchange = () => { S.detectedOnly = only.checked; S.offset = 0; loadSamples(); };
+      const fmtEnd = v => S.scale === "log" ? Math.log10(v).toFixed(2) : sci(v);
+      return el("div", { class: "chosen-met" },
+        el("div", { class: "what" },
+          el("strong", {}, m.annotation || metName(m)),
+          el("div", { class: "sub mono" }, `${m.dataset} · row ${m.row_id} · m/z ${m.mz?.toFixed(4) ?? "—"} · RT ${m.rt?.toFixed(2) ?? "—"}`),
+          el("div", { class: "sub" }, `Detected in ${m.detected.toLocaleString()} of ${m.measured.toLocaleString()} filtered ${m.dataset} samples`)),
+        m.detected ? el("div", { class: "legend" },
+          el("span", { title: sci(m.min) }, fmtEnd(m.min)), el("span", { class: "bar" }), el("span", { title: sci(m.max) }, fmtEnd(m.max)),
+          el("span", {}, S.scale === "log" ? "log10 intensity" : "intensity"),
+          el("span", {}, el("span", { class: "dot", style: "background:#9aa1a9" }), " not detected")) : "",
+        seg,
+        el("label", {}, only, " Detected only"),
+        el("button", { class: "link", onclick: () => chooseMetabolite(null) }, "Clear ✕"));
+    }
+
+    // ---- Statistics: four analyses ------------------------------------------------------
+    // The server calculates each analysis and writes its report: figures with their data,
+    // tables, a summary and caveats (POST /api/stats/<test>/jobs?with_report=true, report.py).
+    // This page only draws them.
+    const TESTS = [
+      { id: "boxplot", name: "Metabolite Boxplots" }, { id: "pcoa", name: "PCoA" },
+      { id: "vankrevelen", name: "Van Krevelen" }, { id: "nosc", name: "Carbon Ox State" },
+    ];
+    const CLASS_LABELS = {
+      superclass: "CANOPUS Superclass", class: "CANOPUS Class", subclass: "CANOPUS Subclass",
+      npclassifier_superclass: "NPClassifier Superclass", npclassifier_class: "NPClassifier Class",
+      npclassifier_pathway: "NPClassifier Pathway",
+    };
+    const PCS = Array.from({ length: 10 }, (_, i) => "PC" + (i + 1));
+    const ST = {
+      test: "pcoa", datasets: null, dataset: null, opts: null, optsErr: null,
+      busy: false, abort: null, progress: null, out: null, err: null,
+      box: { metabolite: null, group_by: "", sel: null, q: "" },
+      pcoa: { distance_metric: "braycurtis", attribute: "", color_by: "", x_axis: "PC1", y_axis: "PC2", sel: null },
+      formula: { show_msbuddy: false, color_by: "superclass", filter_by: "superclass", categories: null, search: "" },
+    };
+    let statsView = null, featureTimer = null, featureSeq = 0, plotlyLoading = null;
+
+    function loadPlotly() {
+      if (window.Plotly) return Promise.resolve();
+      return plotlyLoading ||= new Promise((resolve, reject) => {
+        const s = el("script", { src: "https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js" });
+        s.onload = resolve;
+        s.onerror = () => { plotlyLoading = null; reject(new Error("Could not load Plotly.")); };
+        document.head.append(s);
+      });
+    }
+
+    function showStats() {
+      const form = el("aside", { class: "filters" });
+      const results = el("section", { class: "results" });
+      statsView = { form, results, fields: el("div"), gen: el("div") };
+      form.append(statsView.fields, statsView.gen);
+      main.replaceChildren(el("div", { class: "samples" }, form, results));
+      drawFields(); drawGenerate(); drawStatsResults();
+      if (!ST.datasets) loadStatsDatasets(); else if (!ST.opts) loadOptions();
+    }
+
+    async function loadStatsDatasets() {
+      try {
+        ST.datasets = (await api("/api/datasets")).datasets.filter(d => d.available && d.tables.includes("features")).map(d => d.dataset_name);
+      } catch (err) { ST.optsErr = err.message; ST.datasets = []; }
+      if (!ST.datasets.includes(ST.dataset)) ST.dataset = ST.datasets[0] || null;
+      if (ST.dataset) loadOptions(); else if (statsView) drawFields();
+    }
+
+    async function loadOptions() {
+      const want = ST.dataset, msb = ST.formula.show_msbuddy;
+      ST.opts = null; ST.optsErr = null;
+      if (statsView) drawFields();
+      try {
+        const o = await api(`/api/stats/options?dataset=${encodeURIComponent(want)}&show_msbuddy=${msb}`);
+        if (want !== ST.dataset || msb !== ST.formula.show_msbuddy) return;   // changed meanwhile
+        ST.opts = o;
+        const cols = Object.keys(o.columns);
+        if (!cols.includes(ST.box.group_by)) { ST.box.group_by = cols[0] || ""; ST.box.sel = null; }
+        if (!cols.includes(ST.pcoa.attribute)) { ST.pcoa.attribute = cols[0] || ""; ST.pcoa.sel = null; }
+        if (!cols.includes(ST.pcoa.color_by)) ST.pcoa.color_by = ST.pcoa.attribute;
+      } catch (err) { ST.optsErr = err.message; }
+      if (statsView) drawFields();
+    }
+
+    function setDataset(name) {
+      ST.dataset = name;
+      ST.box.metabolite = null; ST.box.sel = null; ST.pcoa.sel = null; ST.formula.categories = null;
+      loadOptions();
+    }
+
+    const field = (text, input) => el("label", { class: "field" }, text, input);
+    function select(options, value, onchange) {
+      const s = el("select", {}, ...options.map(([v, text]) => el("option", { value: v, ...(v === value ? { selected: "" } : {}) }, text)));
+      s.onchange = () => onchange(s.value);
+      return s;
+    }
+
+    function drawFields() {
+      const parts = [el("h3", {}, "Analysis")];
+      parts.push(el("div", { class: "seg tests" }, ...TESTS.map(t => el("button", {
+        class: ST.test === t.id ? "on" : "",
+        onclick: () => { ST.test = t.id; ST.out = null; ST.err = null; drawFields(); drawStatsResults(); },
+      }, t.name))));
+      if (ST.datasets === null) parts.push(el("p", { class: "status" }, "Loading…"));
+      else if (!ST.datasets.length) parts.push(el("p", { class: "error" }, ST.optsErr || "No datasets with feature tables yet."));
+      else {
+        parts.push(field("Dataset", select(ST.datasets.map(d => [d, d]), ST.dataset, setDataset)));
+        if (ST.optsErr) parts.push(el("p", { class: "error note" }, ST.optsErr));
+        else if (!ST.opts) parts.push(el("p", { class: "status" }, el("span", { class: "spinner" }), " Reading the dataset…"));
+        else if (ST.test === "boxplot") parts.push(...boxFields(ST.opts));
+        else if (ST.test === "pcoa") parts.push(...pcoaFields(ST.opts));
+        else parts.push(...formulaFields(ST.opts));
+      }
+      statsView.fields.replaceChildren(...parts);
+      drawGenerate();
+    }
+
+    const columnChoices = o => Object.keys(o.columns).map(c => [c, label(c)]);
+
+    // Categories of a metadata column with their samples: ticking a category
+    // ticks its samples; each category opens to pick single samples.
+    function sampleSelector(o, col, state, includeEmpty) {
+      const info = o.columns[col];
+      const wrap = el("div");
+      if (!info) return wrap;
+      const vals = info.values.map((v, i) => [v, i]).filter(([v]) => includeEmpty || v !== "");
+      const byCat = new Map(vals.map(([v]) => [v, []]));
+      o.samples.forEach((s, k) => byCat.get(info.values[info.codes[k]])?.push(s));
+      if (!state.sel || state.sel.col !== col)
+        state.sel = { col, cats: new Set(byCat.keys()), samples: new Set([...byCat.values()].flat()), open: new Set() };
+      const sel = state.sel;
+      const name = v => v === "" ? "(no value)" : v;
+
+      function render() {
+        const selected = [...byCat].filter(([v]) => sel.cats.has(v)).reduce((n, [, ss]) => n + ss.filter(s => sel.samples.has(s)).length, 0);
+        const list = el("div", { class: "sel-cats" });
+        for (const [v, ss] of byCat) {
+          const cb = el("input", { type: "checkbox", ...(sel.cats.has(v) ? { checked: "" } : {}) });
+          cb.onchange = () => {
+            if (cb.checked) { sel.cats.add(v); ss.forEach(s => sel.samples.add(s)); }
+            else { sel.cats.delete(v); ss.forEach(s => sel.samples.delete(s)); }
+            render();
+          };
+          const n = ss.filter(s => sel.samples.has(s)).length;
+          const det = el("details", sel.open.has(v) ? { open: "" } : {},
+            el("summary", {}, el("label", { class: "opt", onclick: e => e.stopPropagation() }, cb,
+              el("span", { class: "name", title: name(v) }, name(v)),
+              el("span", { class: "count" }, `${n}/${ss.length}`)),
+              el("span", { class: "count" }, sel.open.has(v) ? "▾ samples" : "▸ samples")));
+          det.ontoggle = () => {
+            if (det.open === sel.open.has(v)) return;   // a redraw opening it again
+            det.open ? sel.open.add(v) : sel.open.delete(v);
+            render();
+          };
+          if (sel.open.has(v)) {
+            const box = el("div", { class: "samples-of" });
+            for (const s of ss) {
+              const scb = el("input", { type: "checkbox", ...(sel.samples.has(s) ? { checked: "" } : {}) });
+              scb.onchange = () => {
+                if (scb.checked) { sel.samples.add(s); sel.cats.add(v); } else sel.samples.delete(s);
+                render();
+              };
+              box.append(el("label", { class: "opt" }, scb, el("span", { class: "name mono", title: s }, s)));
+            }
+            det.append(box);
+          }
+          list.append(det);
+        }
+        wrap.replaceChildren(
+          el("div", { class: "summary-line note" }, el("span", {}, `${selected.toLocaleString()} samples selected`),
+            el("span", {},
+              el("button", { type: "button", class: "link", onclick: () => { sel.cats = new Set(byCat.keys()); sel.samples = new Set([...byCat.values()].flat()); render(); } }, "Select all"), " ",
+              el("button", { type: "button", class: "link", onclick: () => { sel.cats.clear(); sel.samples.clear(); render(); } }, "Clear"))),
+          list);
+      }
+      render();
+      return wrap;
+    }
+
+    // {categories, samples} for the request: null when everything is selected
+    function selection(o, state, includeEmpty) {
+      const sel = state.sel, info = o.columns[sel.col];
+      const all = info.values.filter(v => includeEmpty || v !== "");
+      const inCats = o.samples.filter((_, k) => sel.cats.has(info.values[info.codes[k]]));
+      return {
+        categories: sel.cats.size === all.length ? null : [...sel.cats],
+        samples: inCats.every(s => sel.samples.has(s)) ? null : inCats.filter(s => sel.samples.has(s)),
+      };
+    }
+
+    function boxFields(o) {
+      const s = ST.box;
+      const picked = el("div");
+      const list = el("div", { class: "pick-list" });
+      const drawPicked = () => picked.replaceChildren(s.metabolite
+        ? el("div", { class: "picked" }, el("strong", {}, s.metabolite.annotation || metName(s.metabolite)),
+            el("div", { class: "note mono" }, `row ${s.metabolite.row_id} · m/z ${s.metabolite.mz?.toFixed(4) ?? "—"} · RT ${s.metabolite.rt?.toFixed(2) ?? "—"}`))
+        : el("div", { class: "note" }, "Search, then pick a feature."));
+      const q = el("input", { type: "search", placeholder: "Row ID or annotation, e.g. 5748 or DEET", value: s.q });
+      q.oninput = () => { s.q = q.value; clearTimeout(featureTimer); featureTimer = setTimeout(() => searchFeatures(list, drawPicked), 300); };
+      drawPicked();
+      searchFeatures(list, drawPicked);
+      return [
+        el("h3", {}, "Metabolite"), q, list, picked,
+        field("Group by", select(columnChoices(o), s.group_by, v => { s.group_by = v; s.sel = null; drawFields(); })),
+        el("h3", {}, "Groups and samples"), sampleSelector(o, s.group_by, s, true),
+      ];
+    }
+
+    async function searchFeatures(list, drawPicked) {
+      const seq = ++featureSeq, q = ST.box.q.trim();
+      list.replaceChildren(el("div", { class: "item status" }, "Searching…"));
+      let r;
+      try {
+        r = await api("/api/metabolites/search", postJSON({ samples: { datasets: [ST.dataset] }, limit: 40,
+          ...(/^\d+$/.test(q) ? { row_id: q } : { annotation: q }) }));
+      } catch (err) { if (seq === featureSeq) list.replaceChildren(el("div", { class: "item error" }, err.message)); return; }
+      if (seq !== featureSeq) return;
+      if (!r.metabolites.length) { list.replaceChildren(el("div", { class: "item status" }, "No features match.")); return; }
+      list.replaceChildren(...r.metabolites.map(m => {
+        const item = el("div", { class: "item" + (ST.box.metabolite?.metabolite === m.metabolite ? " on" : ""),
+          onclick: () => { ST.box.metabolite = m; for (const n of list.children) n.classList.remove("on"); item.classList.add("on"); drawPicked(); drawGenerate(); } },
+          el("span", { class: "mono" }, metName(m)), " ", m.annotation ? el("span", {}, m.annotation) : el("span", { class: "status" }, "(no annotation)"),
+          el("div", { class: "count" }, `detected in ${m.detected.toLocaleString()} / ${m.measured.toLocaleString()}`));
+        return item;
+      }));
+    }
+
+    function pcoaFields(o) {
+      const s = ST.pcoa;
+      const cols = columnChoices(o);
+      return [
+        field("Distance matrix", select(o.distance_metrics.map(m => [m, m]), s.distance_metric, v => { s.distance_metric = v; })),
+        field("Attribute for filtering", select(cols, s.attribute, v => {
+          if (s.color_by === s.attribute) s.color_by = v;
+          s.attribute = v; s.sel = null; drawFields();
+        })),
+        el("h3", {}, "Categories and samples"), sampleSelector(o, s.attribute, s, false),
+        field("Color by", select(cols, s.color_by, v => { s.color_by = v; })),
+        el("div", { class: "field-row" },
+          field("X axis", select(PCS.map(p => [p, p]), s.x_axis, v => { s.x_axis = v; })),
+          field("Y axis", select(PCS.map(p => [p, p]), s.y_axis, v => { s.y_axis = v; }))),
+      ];
+    }
+
+    function formulaFields(o) {
+      const s = ST.formula, classCols = Object.entries(CLASS_LABELS);
+      const values = o.class_columns[s.filter_by] || [];
+      if (s.categories) s.categories = s.categories.filter(c => values.some(v => v.value === c));
+      const chosen = new Set(s.categories ?? values.map(v => v.value));
+      const cats = el("div", { class: "sel-cats" }, ...values.map(v => {
+        const cb = el("input", { type: "checkbox", ...(chosen.has(v.value) ? { checked: "" } : {}) });
+        cb.onchange = () => {
+          cb.checked ? chosen.add(v.value) : chosen.delete(v.value);
+          s.categories = chosen.size === values.length ? null : [...chosen];
+        };
+        return el("label", { class: "opt" }, cb, el("span", { class: "name", title: v.value }, v.value), el("span", { class: "count" }, v.count));
+      }));
+      const search = el("input", { type: "search", placeholder: "ID, formula, name or class…", value: s.search });
+      search.oninput = () => { s.search = search.value; };
+      const msb = el("input", { type: "checkbox", ...(s.show_msbuddy ? { checked: "" } : {}) });
+      msb.onchange = () => { s.show_msbuddy = msb.checked; s.categories = null; loadOptions(); };
+      const f = o.formula_features;
+      return [
+        el("p", { class: "note" }, `${f.annotated_features.toLocaleString()} of ${f.total_features.toLocaleString()} features have a molecular formula; ` +
+          `the ${f.top_features.toLocaleString()} most intense are used.`),
+        field("Color by", select(classCols, s.color_by, v => { s.color_by = v; })),
+        field("Filter by", select(classCols, s.filter_by, v => { s.filter_by = v; s.categories = null; drawFields(); })),
+        el("div", { class: "summary-line note" }, el("span", {}, "Categories"), el("span", {},
+          el("button", { type: "button", class: "link", onclick: () => { s.categories = null; drawFields(); } }, "Select all"), " ",
+          el("button", { type: "button", class: "link", onclick: () => { s.categories = []; drawFields(); } }, "Clear"))),
+        cats,
+        field("Search", search),
+        el("label", { class: "opt" }, msb, "Include MSBuddy-predicted formulas"),
+      ];
+    }
+
+    // The request's parameters, or a message saying what is missing
+    function statsParams() {
+      const o = ST.opts, d = ST.dataset;
+      if (ST.test === "boxplot") {
+        const s = ST.box;
+        if (!s.metabolite) return "Pick a metabolite first.";
+        if (!s.group_by || !s.sel) return "Pick a column to group by.";
+        const { categories, samples } = selection(o, s, true);
+        if (s.sel.samples.size === 0) return "Select at least one sample.";
+        return { dataset: d, metabolite: s.metabolite.metabolite, group_by: s.group_by, groups: categories, samples };
+      }
+      if (ST.test === "pcoa") {
+        const s = ST.pcoa;
+        if (!s.sel) return "Pick an attribute.";
+        const { categories, samples } = selection(o, s, false);
+        if (s.sel.samples.size < 2) return "Select at least 2 samples.";
+        return { dataset: d, distance_metric: s.distance_metric, attribute: s.attribute, categories, samples,
+                 color_by: s.color_by, x_axis: s.x_axis, y_axis: s.y_axis };
+      }
+      const s = ST.formula;
+      if (s.categories && !s.categories.length) return "Select at least one category.";
+      return { dataset: d, show_msbuddy: s.show_msbuddy, color_by: s.color_by, filter_by: s.filter_by,
+               categories: s.categories, search: s.search };
+    }
+
+    function drawGenerate() {
+      if (!statsView) return;
+      const ready = ST.opts && !ST.busy && (ST.test !== "boxplot" || ST.box.metabolite);
+      statsView.gen.replaceChildren(
+        el("button", { class: "primary", onclick: generate, ...(ready ? {} : { disabled: "" }) },
+          ST.busy ? "Calculating…" : "Generate"),
+        ST.busy && ST.abort ? el("button", { class: "link", onclick: () => ST.abort.abort() }, "Stop") : "");
+    }
+
+    // The server runs the analysis and writes its report as a job; the page asks it how far
+    // it has got (for the progress bar) until it is done, then draws the report.
+    async function generate() {
+      const params = statsParams();
+      if (typeof params === "string") { ST.err = params; ST.out = null; drawStatsResults(); return; }
+      const test = ST.test;
+      ST.busy = true; ST.err = null; ST.progress = null; ST.abort = new AbortController();
+      const signal = ST.abort.signal;
+      drawGenerate(); drawStatsResults();
+      let job = null;
+      try {
+        job = await api(`/api/stats/${test}/jobs?with_report=true`, { ...postJSON(params), signal });
+        while (job.state === "running") {
+          ST.progress = job.progress;
+          drawProgress();
+          await wait(job.progress.elapsed < 2 ? 200 : 500, signal);
+          job = await api(`/api/stats/jobs/${job.job}`, { signal });
+        }
+        if (job.state === "done") {
+          ST.out = { test, params, dataset: job.result.dataset, report: job.result.report };
+        } else {
+          ST.out = null;
+          ST.err = job.state === "stopped" ? "Stopped." : job.error.detail;
+        }
+      } catch (err) {
+        ST.out = null;
+        ST.err = err.name === "AbortError" ? "Stopped." : err.message;
+        if (err.name === "AbortError" && job) fetch(`/api/stats/jobs/${job.job}`, { method: "DELETE" }).catch(() => {});
+      }
+      ST.busy = false; ST.abort = null; ST.progress = null;
+      if (statsView) { drawGenerate(); drawStatsResults(); }
+    }
+
+    function wait(ms, signal) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, ms);
+        signal.addEventListener("abort", () => { clearTimeout(timer); reject(new DOMException("Stopped", "AbortError")); }, { once: true });
+      });
+    }
+
+    function fmtSeconds(s) {
+      if (s < 60) return Math.max(1, Math.round(s)) + " s";
+      const min = Math.floor(s / 60), sec = Math.round(s % 60);
+      return sec ? `${min} min ${sec} s` : `${min} min`;
+    }
+
+    function drawProgress() {
+      const bar = statsView && statsView.bar;
+      if (!bar || !ST.busy) return;
+      const p = ST.progress;
+      const percent = p ? Math.floor(p.fraction * 100) : 0;
+      bar.track.setAttribute("aria-valuenow", percent);
+      bar.fill.style.width = percent + "%";
+      bar.step.textContent = p ? `${p.step}… ${percent}%` : "Starting…";
+      bar.left.textContent = !p || p.seconds_left == null ? "" :
+        p.seconds_left < 1 ? "Almost done" : `About ${fmtSeconds(p.seconds_left)} left`;
+    }
+
+    function fmtCell(v) {
+      if (v === null || v === undefined || v === "") return "—";
+      if (typeof v !== "number") return String(v);
+      if (Number.isInteger(v)) return v.toLocaleString();
+      const a = Math.abs(v);
+      return a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(3) : String(Number(v.toPrecision(6)));
+    }
+
+    async function drawStatsResults() {
+      const box = statsView.results;
+      const name = TESTS.find(t => t.id === ST.test).name;
+      if (ST.busy) {
+        const fill = el("div", { class: "fill" }), step = el("span"), left = el("span");
+        const track = el("div", { class: "progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-label": "Progress" }, fill);
+        statsView.bar = { track, fill, step, left };
+        box.replaceChildren(el("h2", {}, name), track, el("p", { class: "status progress-text" }, step, left));
+        drawProgress();
+        return;
+      }
+      if (ST.err) { box.replaceChildren(el("p", { class: "error" }, ST.err)); return; }
+      const o = ST.out;
+      if (!o) {
+        box.replaceChildren(el("h2", {}, "Statistics"),
+          el("p", {}, "Pick an analysis and its parameters, then press ", el("strong", {}, "Generate"),
+            ". The server calculates every number and writes the summary, figures and caveats from them."),
+          el("ul", {},
+            el("li", {}, el("strong", {}, "Metabolite Boxplots"), ": one feature's intensity per group, with a Mann-Whitney U or Kruskal-Wallis test."),
+            el("li", {}, el("strong", {}, "PCoA"), ": principal coordinates of a sample distance matrix, with PERMANOVA."),
+            el("li", {}, el("strong", {}, "Van Krevelen"), ": O/C against H/C of the most intense features with a molecular formula."),
+            el("li", {}, el("strong", {}, "Carbon Ox State"), ": the nominal oxidation state of carbon (NOSC) of the same features.")));
+        return;
+      }
+      const r = o.report;
+      const parts = [el("h2", {}, `${TESTS.find(t => t.id === o.test).name} · ${o.dataset}`),
+                     el("div", { class: "md" }, ...r.summary.map(text => el("p", {}, text)))];
+      const plots = [];
+      for (const f of r.figures) {
+        const div = el("div", { class: "plot" });
+        if (f.plotly.layout.height) div.style.height = f.plotly.layout.height + "px";
+        parts.push(el("div", { class: "figure" }, div));
+        plots.push([div, f]);
+      }
+      for (const t of r.tables) {
+        const body = el("tbody", {}, ...t.rows.map(row => el("tr", {}, ...row.map(v => el("td", { class: typeof v === "number" ? "num" : "" }, fmtCell(v))))));
+        parts.push(el("div", { class: "figure" }, el("h3", {}, t.title),
+          el("div", { class: "scroll", style: "max-height:24rem" }, el("table", {},
+            el("thead", {}, el("tr", {}, ...t.columns.map(c => el("th", {}, c)))), body))));
+      }
+      if (r.caveats.length) parts.push(el("h3", {}, "Caveats"), el("ul", { class: "caveats" }, ...r.caveats.map(c => el("li", {}, c))));
+      const raw = el("div");
+      parts.push(el("p", {}, el("button", { onclick: async () => {
+        raw.replaceChildren(el("p", { class: "status" }, "Loading…"));
+        try { raw.replaceChildren(el("pre", { class: "json" }, JSON.stringify(await api(`/api/stats/${o.test}`, postJSON(o.params)), null, 2))); }
+        catch (err) { raw.replaceChildren(el("p", { class: "error" }, err.message)); }
+      } }, "Show the raw numbers (JSON)")), raw);
+      box.replaceChildren(...parts);
+      try { await loadPlotly(); }
+      catch (err) { box.prepend(el("p", { class: "error" }, err.message)); return; }
+      if (o !== ST.out) return;
+      for (const [div, f] of plots) {
+        const layout = { autosize: true, paper_bgcolor: "white", plot_bgcolor: "white", margin: { t: 50, r: 20, b: 60, l: 70 }, ...f.plotly.layout };
+        try { Plotly.newPlot(div, f.plotly.data, layout, { responsive: true, displaylogo: false }); }
+        catch (err) { div.replaceChildren(el("p", { class: "error" }, "Could not draw this figure: " + err.message)); }
+      }
+    }
+
+    // ---- Routing: #<dataset>/<table>, #/sample/<dataset>/<sample>, #/samples, #/metabolites, #/stats ----
+    function route() {
+      clearTimeout(pollTimer);
+      listBox = null;
+      samplesView = metView = statsView = null;
+      const page = { "#/samples": "samples", "#/metabolites": "metabolites", "#/stats": "stats" }[location.hash];
+      for (const a of document.querySelectorAll("nav.top a[data-page]"))
+        a.classList.toggle("active", a.dataset.page === (page || (location.hash.length > 1 ? "" : "datasets")));
+      if (page === "samples") return showSamples();
+      if (page === "metabolites") return showMetabolites();
+      if (page === "stats") return showStats();
+      if (location.hash.startsWith("#/sample/")) {
+        const [dataset, sample] = location.hash.slice(9).split("/").map(decodeURIComponent);
+        return showSample(dataset, sample);
+      }
+      const [name, table] = location.hash.slice(1).split("/").map(decodeURIComponent);
+      if (name) showDataset(name, table || "features"); else showList();
+    }
+    window.addEventListener("hashchange", route);
+    route();
+  </script>
+</body>
+</html>

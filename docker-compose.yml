@@ -14,12 +14,4 @@ services:
       - ./data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
-      # owners (comma-separated GNPS2 usernames): they add and remove admins.
-      # Owners and admins may add/edit/delete datasets; reading stays open.
-      # Override in a .env file: OCEAN_OWNERS=a,b
-      - OCEAN_OWNERS=${OCEAN_OWNERS:-rithi1203,daniel}
-      # optional first admins, used only while data/.admins.json doesn't exist yet
-      - OCEAN_ADMINS=${OCEAN_ADMINS:-}
-      # optional: scripts may send this as X-Admin-Token instead of signing in
-      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
     restart: unless-stopped

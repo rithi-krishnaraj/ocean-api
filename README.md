@@ -35,8 +35,7 @@ API_URL=http://127.0.0.1:8001 npm run dev
 
 ## Endpoints
 
-Reading is open to everyone. Adding, editing and deleting datasets needs a GNPS2 sign-in
-of an owner or admin (`POST /api/auth/login`, then `Authorization: Bearer <token>`).
+There is no sign-in: anyone can read, add, edit and delete datasets.
 
 | Endpoint | Does |
 |---|---|
@@ -45,7 +44,7 @@ of an owner or admin (`POST /api/auth/login`, then `Authorization: Bearer <token
 | `GET /api/datasets/{name}/tables/{table}` | a page of a table (features, metadata, annotations) |
 | `POST /api/datasets` | add a dataset from a GNPS2 task: `{"task_id", "dataset_name"}` |
 | `POST /api/datasets/upload` | add a dataset from uploaded files (features, metadata, optional annotations) |
-| `PATCH /api/datasets/{name}` | rename it, re-import it, hide it or hide some metadata columns |
+| `PATCH /api/datasets/{name}` | rename it or re-import it |
 | `DELETE /api/datasets/{name}` | delete it |
 | `POST /api/samples/search` | samples of chosen datasets filtered by metadata, as map points |
 | `GET /api/samples/metadata?dataset=&sample=` | one sample's metadata |
@@ -54,14 +53,12 @@ of an owner or admin (`POST /api/auth/login`, then `Authorization: Bearer <token
 | `GET /api/stats/options?dataset=` | what the statistics forms offer: samples, metadata columns, classes |
 | `POST /api/stats/{boxplot,pcoa,vankrevelen,nosc}` | run one analysis; `?with_report=true` adds figures and a summary |
 | `POST /api/stats/{test}/jobs`, `GET /api/stats/jobs/{job}` | the same as a job, with progress |
-| `POST /api/auth/login`, `GET /api/auth/me` | GNPS2 sign-in |
-| `GET/POST/DELETE /api/admins` | manage admins (owners only) |
 
 How each analysis is calculated: [STATS.md](STATS.md).
 
 ## Add a dataset
 
-From a client: `POST /api/datasets` (signed in). From the server:
+From a client: `POST /api/datasets`. From the server:
 
 ```bash
 make download ARGS="<task_id> <dataset_name>"
@@ -70,18 +67,12 @@ make download ARGS="<task_id> <dataset_name>"
 Each dataset is a folder `data/<name>/` with `info.json` and its tables as Parquet.
 The running API sees new data at once.
 
-## Owners and admins
-
-Owners are set in `OCEAN_OWNERS` (default `rithi1203,daniel`, override in `.env`).
-Admins are kept in `data/.admins.json`; owners add and remove them.
-
 ## Code
 
 | File | Role |
 |---|---|
 | `app.py` | the API routes |
-| `auth.py`, `admins.py` | GNPS2 sign-in, owners and admins |
-| `visibility.py` | hidden datasets and metadata columns |
+| `index.html` | a page at `/` that calls every route |
 | `tables.py` | reading and writing the Parquet tables |
 | `importer.py` | imports a GNPS2 task or uploaded files |
 | `convert.py` | rewrites older datasets in row groups |

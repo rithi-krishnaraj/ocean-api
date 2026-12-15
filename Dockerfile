@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py auth.py admins.py visibility.py tables.py importer.py convert.py stats.py report.py progress.py ./
+COPY app.py tables.py importer.py convert.py stats.py report.py progress.py index.html ./
 
 # numba caches its compiled statistics kernels here (the container runs as the host user)
 ENV NUMBA_CACHE_DIR=/tmp/numba-cache
