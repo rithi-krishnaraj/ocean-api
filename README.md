@@ -2,8 +2,7 @@
 
 The Ocean Metabolome Portal's backend. It holds the datasets
 (GNPS2 FBMN or Everything Bagel tasks, or uploaded tables) and does all the filtering,
-counting and statistics; the React portal (`ocean-metabolome-portal/frontend`) and any
-other client only show the results.
+counting and statistics; the React portal (`ocean-metabolome-portal/frontend`) only show the results.
 
 Production: **https://ocean-metabolome-portal.gnps2.org** (Docker on GNPS2's servers).
 
@@ -36,7 +35,7 @@ API_URL=http://127.0.0.1:8001 npm run dev
 ## Endpoints
 
 Reading is open to everyone. Adding, editing and deleting datasets needs a sign-in by
-rithi1203 or daniel (`POST /api/auth/login`, then `Authorization: Bearer <token>`).
+the owner
 
 | Endpoint | Does |
 |---|---|
@@ -71,13 +70,7 @@ The running API sees new data at once.
 
 ## Sign-in
 
-Only two people can sign in, rithi1203 and daniel. Their passwords go in a `.env` file
-next to `docker-compose.yml` (it isn't in git, so ask one of them for it):
-
-```
-RITHI1203_PASSWORD=...
-DANIEL_PASSWORD=...
-```
+Only the owners can sign in. 
 
 ## Code
 
