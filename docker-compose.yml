@@ -2,14 +2,20 @@
 # docker-compose-production.yml (ocean-metabolome-portal.gnps2.org); see the Makefile.
 services:
   ocean-portal:
+    image: ocean-portal
     build:
       context: .
       dockerfile: Dockerfile
     container_name: ocean-portal
+    # run as the host user (set by the Makefile) so the datasets it imports stay theirs
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     volumes:
-      - ./data:/app/data:rw
-      # mounted, so adding a dataset needs no rebuild: edit it, then `make import`
-      - ./datasets.yaml:/app/datasets.yaml:ro
+      # the datasets; the API imports, renames and deletes them here
+      - ./data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      # Admin page passwords for rithi1203 and daniel, from a .env file next to this one
+      # (not in git). They may add/edit/delete datasets; reading stays open.
+      - RITHI1203_PASSWORD=${RITHI1203_PASSWORD:-}
+      - DANIEL_PASSWORD=${DANIEL_PASSWORD:-}
     restart: unless-stopped

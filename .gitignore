@@ -1,10 +1,28 @@
-# Imported datasets (hundreds of MB; rebuilt on the server with `make import`)
-data/
+# Imported datasets (rebuild with importer.py or the Admin page)
+data/*
+!data/.gitkeep
 
 # Python
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
 
-# Local secrets, if any are ever added
+# Local secrets / config
 .env
+.env.*
+*.pem
+*.key
+
+# Logs
+*.log
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# The datasets from before the move to Parquet (kept in case they are needed)
+old-data/
